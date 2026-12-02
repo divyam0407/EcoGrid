@@ -3,6 +3,7 @@ import { prisma, config } from '../../config';
 import '../../middleware/auth';
 import axios from 'axios';
 import { operationalFeatures } from './operational-features';
+import { alignOccupancy, DEFAULT_OCCUPANCY_TOLERANCE_MS } from './occupancy-alignment';
 
 const org = (req: Request) => req.user!.organizationId;
 const modelSummary = (model: any) => {
@@ -87,14 +88,22 @@ export const runForecast = async (req: Request, res: Response) => {
     const historicalOperationalData = await operationalFeatures(organizationId, model.buildingId, orderedReadings.map((r) => r.timestamp), organization?.timezone || 'UTC');
     const historicalOpsByTime = new Map(historicalOperationalData.map((v) => [v.timestamp, v]));
     if (!orderedReadings.length) return res.status(422).json({ error: 'No non-future readings are available for forecasting.' });
+    const first = orderedReadings[0].timestamp; const last = orderedReadings[orderedReadings.length - 1].timestamp;
+    const occupancyRows = await prisma.occupancyRecord.findMany({ where: { organizationId, buildingId: model.buildingId, roomId: null,
+      granularity: 'BUILDING_LEVEL', dataSource: 'IBLEND_REAL_WORLD', sourceType: 'WIFI_ASSOCIATION',
+      timestamp: { gte: new Date(first.getTime() - DEFAULT_OCCUPANCY_TOLERANCE_MS), lte: last } },
+      select: { organizationId: true, buildingId: true, roomId: true, granularity: true, sourceType: true, timestamp: true, occupancyCount: true }, orderBy: { timestamp: 'asc' } });
+    const occupancyAligned = alignOccupancy(orderedReadings.map(r => ({ organizationId, buildingId: model.buildingId, timestamp: r.timestamp })), occupancyRows);
     const lastTimestamp = orderedReadings[orderedReadings.length - 1].timestamp;
     const forecastStart = new Date(Math.max(nextUtcHour.getTime(), Math.ceil((lastTimestamp.getTime() + 1) / 3600000) * 3600000));
     const futureTimestamps = Array.from({ length: Number(horizonHours) + 25 }, (_, i) => new Date(forecastStart.getTime() - (25 - i) * 3600000));
     const futureOperationalData = await operationalFeatures(organizationId, model.buildingId, futureTimestamps, organization?.timezone || 'UTC');
     const response = await axios.post(`${config.pythonServiceUrl}/api/forecast/models/${model.id}/predict`, {
       organization_id: organizationId, horizon_hours: Number(horizonHours), forecast_start: forecastStart.toISOString(),
-      historical_data: orderedReadings.map((r) => ({ timestamp: r.timestamp.toISOString(), consumption_kwh: r.consumptionKwh, power_kw: r.powerKw,
-        interval_minutes: r.intervalMinutes, quality_status: r.qualityStatus, ...(historicalOpsByTime.get(r.timestamp.toISOString()) || {}) })), timezone: organization?.timezone || 'UTC',
+      historical_data: orderedReadings.map((r, index) => ({ timestamp: r.timestamp.toISOString(), consumption_kwh: r.consumptionKwh, power_kw: r.powerKw,
+        interval_minutes: r.intervalMinutes, quality_status: r.qualityStatus, ...(historicalOpsByTime.get(r.timestamp.toISOString()) || {}),
+        occupancy_count: occupancyAligned[index].occupancyCount, occupancy_timestamp: occupancyAligned[index].occupancyTimestamp,
+        occupancy_age_ms: occupancyAligned[index].occupancyAgeMs, occupancy_match: occupancyAligned[index].occupancyMatch })), timezone: organization?.timezone || 'UTC',
       future_operational_data: futureOperationalData,
     }, { timeout: 120000, headers: { 'X-Import-Service-Token': config.importServiceToken } });
     const predictions = response.data.forecasts || [];
@@ -109,7 +118,15 @@ export const runForecast = async (req: Request, res: Response) => {
       update: { modelVersion: `${model.algorithm}-v${model.version}`, predictedKwh: f.predicted_consumption_kwh,
         confidenceLower: f.confidence_lower, confidenceUpper: f.confidence_upper, horizonHours: Number(horizonHours), leadHours: index + 1, createdAt: new Date() },
     })));
-    return res.json({ ...response.data, forecastStart: forecastStart.toISOString(), metrics: model.metricsJson ? JSON.parse(model.metricsJson) : null, model: modelSummary(model), dataSource: model.dataSource });
+    const matchedOccupancy = occupancyAligned.filter(v => v.occupancyMatch !== 'UNMATCHED').length;
+    return res.json({ ...response.data, forecastStart: forecastStart.toISOString(), metrics: model.metricsJson ? JSON.parse(model.metricsJson) : null, model: modelSummary(model), dataSource: model.dataSource,
+      occupancyAlignment: { toleranceMinutes: 10, matchedCount: matchedOccupancy, unmatchedCount: occupancyAligned.length - matchedOccupancy,
+        matchedPercent: occupancyAligned.length ? matchedOccupancy / occupancyAligned.length * 100 : null,
+        points: orderedReadings.slice(-168).map((reading, index) => { const aligned = occupancyAligned[orderedReadings.length - Math.min(168, orderedReadings.length) + index]; return {
+          timestamp: reading.timestamp.toISOString(), energyKwh: reading.consumptionKwh, occupancyCount: aligned.occupancyCount,
+          occupancyTimestamp: aligned.occupancyTimestamp, occupancyAgeMinutes: aligned.occupancyAgeMs === null ? null : aligned.occupancyAgeMs / 60000,
+          occupancyMatch: aligned.occupancyMatch,
+        }; }) } });
   } catch (error: any) { return res.status(error.response?.status || 503).json({ error: error.response?.data?.detail || 'Forecast service is unavailable.' }); }
 };
 

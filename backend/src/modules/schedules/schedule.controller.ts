@@ -5,6 +5,7 @@ import path from 'path';
 import csvParser from 'csv-parser';
 import { Readable } from 'stream';
 import { config, prisma } from '../../config';
+import { applyOperationalBuildingOverride, mapOperationalRows, OperationalFieldMapping, OperationalImportKind } from './operational-import-mapping';
 
 const DAY_NAMES: Record<string, number> = { monday: 0, mon: 0, tuesday: 1, tue: 1, wednesday: 2, wed: 2, thursday: 3, thu: 3, friday: 4, fri: 4, saturday: 5, sat: 5, sunday: 6, sun: 6 };
 const csv = (value: unknown) => `"${String(value ?? '').replace(/"/g, '""')}"`;
@@ -143,16 +144,33 @@ export const importOperationalCsv = async (req: Request, res: Response) => {
   const dataSource = isCalendar ? 'ACADEMIC_CALENDAR' : 'ACADEMIC_TIMETABLE';
   const sha = crypto.createHash('sha256').update(file.buffer).digest('hex');
   let rows: Record<string,string>[];
-  try { rows = await parseCsv(file.buffer); } catch { return res.status(400).json({ error: 'CSV could not be parsed.' }); }
+  let fieldMapping: OperationalFieldMapping | undefined;
+  try {
+    rows = await parseCsv(file.buffer);
+    if (req.body.fieldMapping) {
+      fieldMapping = JSON.parse(String(req.body.fieldMapping));
+      if (!fieldMapping || typeof fieldMapping !== 'object' || Array.isArray(fieldMapping)) throw new Error('Invalid field mapping.');
+      const buildingOverride = fieldMapping.building_id_override;
+      if (buildingOverride !== undefined && (typeof buildingOverride !== 'string' || buildingOverride.length > 128)) throw new Error('Invalid organization building override.');
+      const sourceMapping = { ...fieldMapping };
+      delete sourceMapping.building_id_override;
+      rows = mapOperationalRows(dataSource as OperationalImportKind, rows, sourceMapping);
+    }
+  } catch (error: any) { return res.status(400).json({ error: error.message || 'CSV could not be parsed or its field mapping is invalid.' }); }
   if (!rows.length) return res.status(400).json({ error: 'CSV contains no data rows.' });
-  const fingerprint = crypto.createHash('sha256').update(`${dataSource}:${sha}`).digest('hex');
+  const mappingKey = fieldMapping ? `:${JSON.stringify(Object.fromEntries(Object.entries(fieldMapping).sort(([a], [b]) => a.localeCompare(b))))}` : '';
+  const fingerprint = crypto.createHash('sha256').update(`${dataSource}:${sha}${mappingKey}`).digest('hex');
   const existingBatch = await prisma.dataImportBatch.findUnique({ where: { organizationId_requestFingerprint: { organizationId: orgId, requestFingerprint: fingerprint } }, include: { files: true, rejectedRows: true } });
   if (existingBatch) return res.json({ batch: existingBatch, duplicate: true });
 
   const rejects: Array<{ rowNumber: number; rawTimestamp: string | null; rawValue: string | null; reason: string }> = [];
+  const calendarSourceRows: Array<{ sourceRow: number; date: string; working_day: string; activity: string }> = [];
   const accepted: any[] = []; const seen = new Set<string>(); const slots = new Map<string, Array<{ start: string; end: string }>>();
   const buildings = await prisma.building.findMany({ where: { organizationId: orgId }, include: { rooms: true, departments: true } });
   const buildingById = new Map(buildings.map(b => [b.id, b]));
+  const buildingOverride = fieldMapping?.building_id_override;
+  if (buildingOverride && !buildingById.has(buildingOverride)) return res.status(400).json({ error: 'Selected building override does not belong to the active organization.' });
+  if (buildingOverride) rows = applyOperationalBuildingOverride(rows, buildingOverride);
   const buildingByName = new Map<string, typeof buildings>();
   buildings.forEach(b => buildingByName.set(b.name.toLowerCase(), [...(buildingByName.get(b.name.toLowerCase()) || []), b]));
   for (let i = 0; i < rows.length; i++) {
@@ -207,15 +225,21 @@ export const importOperationalCsv = async (req: Request, res: Response) => {
         data = { organizationId: orgId, buildingId: building!.id, roomId: room!.id, departmentId: department?.id || null, activityName, activityType, dayOfWeek: day, startTime, endTime, startDatetime, endDatetime, expectedOccupancy: expected ?? 0, timezone, recurrenceRule, recurrenceEnd, sourceType: 'TIMETABLE_CSV', status: rowStatus, sourceRow: rowNo };
         key = [building.id, room!.id, day, startTime, endTime, activityName, recurrenceRule, startDatetime?.toISOString() || '', recurrenceEnd?.toISOString() || '', timezone].join('|');
       } else {
-        const title = r.title || ''; const eventType = (r.event_type || '').toUpperCase();
+        const dailyBlend = Boolean(r.date && r.activity !== undefined && r.working_day !== undefined);
+        const title = dailyBlend ? r.activity : r.title || '';
+        const eventType = dailyBlend ? 'SPECIAL_EVENT' : (r.event_type || '').toUpperCase();
         if (!title || !['HOLIDAY','EXAMINATION','VACATION','SPECIAL_EVENT'].includes(eventType)) throw new Error('title and event_type (HOLIDAY, EXAMINATION, VACATION, SPECIAL_EVENT) are required.');
         const rowStatus = (r.status || 'ACTIVE').toUpperCase();
         if (!['ACTIVE','CANCELLED'].includes(rowStatus)) throw new Error('status must be ACTIVE or CANCELLED.');
         if (r.all_day && !['true','false','1','0','yes','no'].includes(r.all_day.toLowerCase())) throw new Error('all_day must be true/false or 1/0.');
-        const start = parseTimestamp(r.start_datetime || '', timezone); const end = parseTimestamp(r.end_datetime || '', timezone);
+        if (dailyBlend && !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) throw new Error('Date must use YYYY-MM-DD.');
+        const dailyTimezone = dailyBlend && !r.timezone ? 'Asia/Kolkata' : timezone;
+        const start = dailyBlend ? parseTimestamp(`${r.date} 00:00`, dailyTimezone) : parseTimestamp(r.start_datetime || '', timezone);
+        const end = dailyBlend ? new Date(start.getTime() + 86400000) : parseTimestamp(r.end_datetime || '', timezone);
         if (end <= start) throw new Error('end_datetime must be later than start_datetime.');
-        data = { organizationId: orgId, buildingId: building?.id || null, roomId: room?.id || null, departmentId: department?.id || null, title, eventType, startDatetime: start, endDatetime: end, timezone, allDay: ['true','1','yes'].includes((r.all_day || '').toLowerCase()), status: rowStatus, sourceType: 'CALENDAR_CSV', sourceRow: rowNo };
-        key = [building?.id || '', room?.id || '', department?.id || '', eventType, start.toISOString(), end.toISOString(), title, timezone].join('|');
+        data = { organizationId: orgId, buildingId: building?.id || null, roomId: room?.id || null, departmentId: department?.id || null, title, eventType, startDatetime: start, endDatetime: end, timezone: dailyTimezone, allDay: dailyBlend || ['true','1','yes'].includes((r.all_day || '').toLowerCase()), status: rowStatus, sourceType: 'CALENDAR_CSV', sourceRow: rowNo };
+        if (dailyBlend) calendarSourceRows.push({ sourceRow: rowNo, date: r.date, working_day: r.working_day, activity: r.activity });
+        key = [building?.id || '', room?.id || '', department?.id || '', eventType, start.toISOString(), end.toISOString(), title, dailyTimezone].join('|');
       }
       if (seen.has(key)) throw new Error('Duplicate entry in this file.');
       seen.add(key); data.recordKey = crypto.createHash('sha256').update(key).digest('hex'); accepted.push({ data, key, rawRow: r });
@@ -226,7 +250,7 @@ export const importOperationalCsv = async (req: Request, res: Response) => {
     : prisma.operationalSchedule.findFirst({ where: { organizationId: orgId, buildingId: entry.data.buildingId, roomId: entry.data.roomId, activityName: entry.data.activityName, status: 'ACTIVE', recurrenceRule: entry.data.recurrenceRule, recordKey: entry.data.recordKey }, select: { id: true } })));
   const valid = accepted.filter((_, i) => !duplicateChecks[i]);
   accepted.forEach((_, i) => { if (duplicateChecks[i]) rejects.push({ rowNumber: accepted[i].data.sourceRow, rawTimestamp: accepted[i].rawRow.start_datetime || accepted[i].rawRow.start_time || null, rawValue: json(accepted[i].rawRow), reason: 'Duplicate of an existing active record.' }); });
-  const batchData: any = { organizationId: orgId, dataSource, datasetName: isCalendar ? 'Academic calendar' : 'Academic timetable', license: 'Organization supplied data', sourceUrl: null, originalFilename: file.originalname, fileSha256: sha, sourceTimezone: 'Per-row IANA timezone; defaults to UTC', rawUnit: 'Not applicable', preprocessingVer: 'a6.1', totalRowsProcessed: rows.length, validRecordsCount: valid.length, rejectedCount: rejects.length, status: rejects.length ? (valid.length ? 'COMPLETED_WITH_WARNINGS' : 'FAILED') : 'COMPLETED', progressPercent: 100, currentStage: 'Completed', completedAt: new Date(), requestFingerprint: fingerprint, mappingJson: json({ kind: dataSource, timezoneDefault: 'UTC' }), errorLogJson: rejects.length ? json(rejects.map(x => ({ rowNumber: x.rowNumber, reason: x.reason }))) : null, files: { create: { fieldName: 'file', originalFilename: file.originalname, sha256: sha, sizeBytes: file.size, mediaType: file.mimetype || 'text/csv', storagePath: `sha256:${sha}` } } };
+  const batchData: any = { organizationId: orgId, dataSource, datasetName: isCalendar ? 'Academic calendar' : 'Academic timetable', license: 'Organization supplied data', sourceUrl: null, originalFilename: file.originalname, fileSha256: sha, sourceTimezone: isCalendar ? 'Per-row IANA timezone; I-BLEND daily dates use Asia/Kolkata' : 'Per-row IANA timezone; defaults to UTC', rawUnit: 'Not applicable', preprocessingVer: 'a6.1', totalRowsProcessed: rows.length, validRecordsCount: valid.length, rejectedCount: rejects.length, status: rejects.length ? (valid.length ? 'COMPLETED_WITH_WARNINGS' : 'FAILED') : 'COMPLETED', progressPercent: 100, currentStage: 'Completed', completedAt: new Date(), requestFingerprint: fingerprint, mappingJson: json({ kind: dataSource, timezoneDefault: isCalendar ? 'Asia/Kolkata' : 'UTC', calendarSourceRows, ...(fieldMapping ? { fieldMapping } : {}) }), errorLogJson: rejects.length ? json(rejects.map(x => ({ rowNumber: x.rowNumber, reason: x.reason }))) : null, files: { create: { fieldName: 'file', originalFilename: file.originalname, sha256: sha, sizeBytes: file.size, mediaType: file.mimetype || 'text/csv', storagePath: `sha256:${sha}` } } };
   const sourceDirectory = path.resolve(config.importStorageDir, 'operational', orgId);
   const sourcePath = path.join(sourceDirectory, `${sha}.csv`);
   let sourceCreated = false;

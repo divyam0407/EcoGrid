@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import api from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import { formatMoney } from '../../utils/currency';
 import {
   FileSpreadsheet,
   Download,
@@ -150,7 +151,7 @@ export const Reports: React.FC = () => {
           <div className="bg-slate-850 p-4 rounded-xl border border-slate-800">
             <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block mb-1">Total Expenditure</span>
             <span className="text-xl font-bold text-white font-mono">
-              {report?.metrics?.totalElectricityExpenditure == null ? 'Unavailable' : `${report?.metrics?.currency || ''} ${report.metrics.totalElectricityExpenditure.toLocaleString()}`}
+              {report?.metrics?.totalElectricityExpenditure == null ? 'Unavailable' : formatMoney(report.metrics.totalElectricityExpenditure, report.metrics.currency)}
             </span>
           </div>
         </div>

@@ -57,6 +57,10 @@ def prepare_hourly(raw_readings: Iterable[Dict[str, Any]], timezone: str) -> Tup
     for column in ["is_holiday", "calendar_data_available", "scheduled_classes", "schedule_data_available"]:
         if column in frame.columns:
             aggregation[column] = "max"
+    if "occupancy_count" in frame.columns:
+        frame["occupancy_count"] = pd.to_numeric(frame["occupancy_count"], errors="coerce")
+        frame.loc[~np.isfinite(frame["occupancy_count"]) | (frame["occupancy_count"] < 0), "occupancy_count"] = np.nan
+        aggregation["occupancy_count"] = "mean"
     if "temperature_c" in frame.columns:
         aggregation["temperature_c"] = "mean"
     hourly = frame.set_index("timestamp").resample("1h").agg(aggregation)
@@ -98,6 +102,12 @@ def prepare_hourly(raw_readings: Iterable[Dict[str, Any]], timezone: str) -> Tup
     prior = hourly["consumption_kwh"].shift(1)
     hourly["rolling_mean_24h"] = prior.rolling(24, min_periods=24).mean()
     hourly["rolling_mean_168h"] = prior.rolling(168, min_periods=168).mean()
+    if "occupancy_count" in hourly.columns:
+        # Only occupancy observed before the target hour is exposed to forecasting.
+        prior_occupancy = hourly["occupancy_count"].shift(1)
+        hourly["occupancy_lag_1h"] = prior_occupancy
+        hourly["occupancy_delta_1h"] = prior_occupancy - hourly["occupancy_count"].shift(2)
+        hourly["occupancy_mean_6h"] = prior_occupancy.rolling(6, min_periods=6).mean()
     hourly = hourly.reset_index()
     metadata = {
         "input_readings": len(rows),
@@ -122,3 +132,6 @@ def make_supervised(hourly: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
     required = ["consumption_kwh", "lag_1h", "lag_24h", "lag_168h", "rolling_mean_24h", "rolling_mean_168h"]
     result = hourly.dropna(subset=required).copy()
     return result, feature_columns
+
+
+OCCUPANCY_FEATURES = ["occupancy_lag_1h", "occupancy_delta_1h", "occupancy_mean_6h"]

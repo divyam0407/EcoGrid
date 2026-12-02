@@ -191,6 +191,9 @@ export const DemandForecasting: React.FC = () => {
           <div>Train/validation/test: {model.trainingRows}/{model.validationRows}/{model.testRows}</div>
           <div>{model.errorMessage || (model.artifactSha256 ? `Artifact SHA-256 ${model.artifactSha256.slice(0, 12)}…` : 'Artifact pending')}</div>
         </div>; })()}
+      {!forecastData && models.find((item) => item.id === selectedModelId)?.metrics?.occupancy_comparison && (() => { const comparison = models.find((item) => item.id === selectedModelId)?.metrics?.occupancy_comparison; return <div className="rounded border border-slate-800 bg-slate-950/60 p-3 text-xs text-slate-300">
+        <b className="text-white">Saved occupancy evaluation:</b> {comparison.available ? `baseline test MAE ${comparison.baseline?.test?.mae?.toFixed?.(2) ?? '—'} kWh · occupancy-aware test MAE ${comparison.occupancy_aware?.test?.mae?.toFixed?.(2) ?? '—'} kWh · ${comparison.matched_percent?.toFixed?.(1) ?? '—'}% of valid energy observations matched` : comparison.reason}
+      </div>; })()}
       </section>
 
       {forecastData?.metrics?.comparison && <section className="bg-slate-900 border border-slate-800 rounded-xl p-4">
@@ -200,6 +203,30 @@ export const DemandForecasting: React.FC = () => {
           {Object.entries(forecastData.metrics.comparison).map(([name, values]: [string, any]) => <tr key={name} className="border-t border-slate-800"><td className="py-2">{name}{name === forecastData.metrics.selected_model ? ' · selected' : ''}</td><td>{values.validation?.mae?.toFixed?.(2) ?? '—'}</td><td>{values.test?.mae?.toFixed?.(2) ?? '—'}</td><td>{values.test?.rmse?.toFixed?.(2) ?? '—'}</td><td>{values.test?.wape?.toFixed?.(1) ?? '—'}%</td></tr>)}
         </tbody></table></div>
         <div className="mt-3 grid sm:grid-cols-2 gap-2">{[24, 168].map((hours) => { const result = forecastData.metrics.horizon_metrics?.[String(hours)]; return <div key={hours} className="rounded border border-slate-800 p-2 text-xs text-slate-300">{hours}-hour fixed-origin held-out check: {result?.available ? `MAE ${result.metrics.mae.toFixed(2)} kWh · RMSE ${result.metrics.rmse.toFixed(2)} kWh · ${result.origins} origin` : result?.reason || 'Not evaluated'}</div>; })}</div>
+      </section>}
+
+      {forecastData?.metrics?.occupancy_comparison && <section className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <h2 className="text-sm font-bold text-white">Occupancy-aware model evaluation</h2>
+        <p className="mt-1 mb-3 text-xs text-slate-400">Meter-specific chronological comparison uses only building-level observations at or before each energy timestamp, no older than 10 minutes. Occupancy features are shifted before the target hour. This reports an evaluation alternative; the displayed forecast uses the registered model above.</p>
+        {forecastData.metrics.occupancy_comparison.available ? <div className="grid gap-3 sm:grid-cols-4 text-xs text-slate-300">
+          <div className="rounded border border-slate-800 p-3">Matched energy observations<br /><b>{forecastData.metrics.occupancy_comparison.matched_observations?.toLocaleString?.() ?? '—'}</b> · {forecastData.metrics.occupancy_comparison.matched_percent?.toFixed?.(1) ?? '—'}%</div>
+          <div className="rounded border border-slate-800 p-3">Unmatched observations<br /><b>{forecastData.metrics.occupancy_comparison.unmatched_observations?.toLocaleString?.() ?? '—'}</b> · unavailable features remain missing</div>
+          <div className="rounded border border-slate-800 p-3">Baseline test MAE<br /><b>{forecastData.metrics.occupancy_comparison.baseline?.test?.mae?.toFixed?.(2) ?? '—'} kWh</b></div>
+          <div className="rounded border border-slate-800 p-3">Occupancy-aware test MAE<br /><b>{forecastData.metrics.occupancy_comparison.occupancy_aware?.test?.mae?.toFixed?.(2) ?? '—'} kWh</b><br />Δ MAE {forecastData.metrics.occupancy_comparison.delta_test_mae_kwh?.toFixed?.(2) ?? '—'} kWh</div>
+          <div className="sm:col-span-4 text-[11px] text-slate-400">{forecastData.metrics.occupancy_comparison.test_result}. A lower chronological test error is evidence for this meter and source only; it does not establish campus-wide improvement.</div>
+        </div> : <p className="text-xs text-amber-200">{forecastData.metrics.occupancy_comparison.reason || 'Insufficient matched occupancy history for a fair model comparison.'} Baseline forecasts remain available.</p>}
+      </section>}
+
+      {forecastData?.occupancyAlignment && <section className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="text-sm font-bold text-white">Observed energy and building occupancy</h2><p className="mt-1 text-xs text-slate-400">Same-building, building-level as-of matches; no future occupancy samples. Main and UPS meters remain separate.</p></div>
+          <div className="text-right text-xs text-slate-300">Coverage: <b>{forecastData.occupancyAlignment.matchedPercent?.toFixed?.(1) ?? '—'}%</b><br /><span className="text-slate-500">{forecastData.occupancyAlignment.matchedCount} matched · {forecastData.occupancyAlignment.unmatchedCount} unmatched</span></div></div>
+        <div className="mt-3 h-56">{forecastData.occupancyAlignment.points?.some((point: any) => point.occupancyCount !== null) ? <ResponsiveContainer width="100%" height="100%"><LineChart data={forecastData.occupancyAlignment.points}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#26364b" /><XAxis dataKey="timestamp" tickFormatter={(value) => new Date(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} stroke="#718096" tick={{ fontSize: 10 }} />
+          <YAxis yAxisId="energy" stroke="#38bdf8" tick={{ fontSize: 10 }} /><YAxis yAxisId="occupancy" orientation="right" stroke="#a78bfa" tick={{ fontSize: 10 }} />
+          <Tooltip contentStyle={{ backgroundColor: '#111b2b', border: '1px solid #334155', borderRadius: '10px', fontSize: '12px' }} labelFormatter={(value) => new Date(value).toLocaleString()} />
+          <Legend /><Line yAxisId="energy" dataKey="energyKwh" name="Energy (kWh)" stroke="#38bdf8" dot={false} connectNulls={false} /><Line yAxisId="occupancy" dataKey="occupancyCount" name="Building occupancy (people)" stroke="#a78bfa" dot={false} connectNulls={false} />
+        </LineChart></ResponsiveContainer> : <div className="flex h-full items-center justify-center text-xs text-slate-500">No occupancy samples within the 10-minute matching tolerance for these readings.</div>}</div>
+        <p className="mt-2 text-[10px] text-slate-500">Energy time labels are used as conservative measurement cutoffs because the source interval start/end convention is not established. Matched occupancy age is at most 10 minutes.</p>
       </section>}
 
       <section className="bg-slate-900 border border-slate-800 rounded-xl p-4">

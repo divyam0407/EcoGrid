@@ -11,10 +11,10 @@
 
 ## Request and data flow
 
-A browser request carries the user session and active organization to Express. Express performs authentication and authorization, loads organization-scoped records through Prisma, then calls FastAPI for analytical work when needed. Results return to Express, are validated/persisted, and are returned to the client. Imports enter through multipart upload to the API, are hashed and validated, then normalized and persisted with batch/file/rejection records. The demo telemetry path uses the same authenticated API and database, but its source is marked `SYNTHETIC_DEMO` / `SIMULATED_LIVE_TELEMETRY`.
+React sends requests to the Express API with the user session and active organization. Express performs authentication and authorization, loads organization-scoped data from PostgreSQL through Prisma, and calls FastAPI for analytical work. FastAPI returns forecasts, anomaly evidence, operational results or optimization output to Express; Express validates and persists applicable records through Prisma before responding to React. The forecast worker polls and claims queued model records, calls FastAPI training, and persists lifecycle, provenance and artifact references. FastAPI stores model files in the configured external artifact directory. Imports enter through multipart upload to Express, are hashed and validated, then normalized and persisted with batch/file/rejection records. The demo telemetry path uses the same authenticated API and database, but its source is marked `SYNTHETIC_DEMO` / `SIMULATED_LIVE_TELEMETRY`.
 
 ## Operational boundaries
 
 The F4 demo runs a dedicated intelligence service on port 8001 with an explicitly configured model-artifact directory and a guarded `ecogrid_demo` database wrapper. This local demo startup is not a production deployment architecture. The application does not claim external cloud storage, transactional email, payment processing, distributed workers, or managed backups as part of the demonstration.
 
-See `diagrams/01-overall-architecture.mmd` and `diagrams/02-component-interaction.mmd`.
+See [the overall architecture](diagrams/01-overall-architecture.mmd), [the component sequence](diagrams/02-component-interaction.mmd), and the corresponding PNG exports in `diagrams/rendered/`.

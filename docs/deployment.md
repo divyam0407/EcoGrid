@@ -251,7 +251,10 @@ with appropriately licensed real-world university data.
 The following values are currently consumed by the application: backend
 `DATABASE_URL`, `JWT_SECRET`, `JWT_ACCESS_TTL_SECONDS`, `COOKIE_SAME_SITE`,
 `CORS_ORIGIN`, `IMPORT_SERVICE_TOKEN`, `IMPORT_STORAGE_DIR`,
-`PYTHON_SERVICE_URL`, and `PORT`; `TRUST_PROXY=1` enables one trusted proxy hop.
+`PYTHON_SERVICE_URL`, and `PORT`; resumable-import limits are configurable with
+`IMPORT_CHUNK_BYTES`, `IMPORT_MAX_FILE_BYTES`, `IMPORT_MAX_BATCH_BYTES`,
+`IMPORT_MAX_FILES`, `IMPORT_DB_BATCH_ROWS`, and `IMPORT_MAX_CSV_LINE_BYTES`.
+`TRUST_PROXY=1` enables one trusted proxy hop.
 The Python service consumes `IMPORT_SERVICE_TOKEN`, `IMPORT_STORAGE_DIR`, and
 `MODEL_ARTIFACT_DIR`. Compose also requires `POSTGRES_USER`,
 `POSTGRES_PASSWORD`, and `POSTGRES_DB`.

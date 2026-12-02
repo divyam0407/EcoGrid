@@ -1,0 +1,13 @@
+# Occupancy-aware energy intelligence
+
+EcoGrid aligns building-level occupancy with meter readings only within the same organization and building. The default tolerance is ten minutes. For each energy timestamp, alignment selects the latest valid occupancy observation at or before that timestamp; it never selects a future observation, interpolates, fills a missing value, or fans out an energy row through a database join. Exact and previous matches retain the original occupancy timestamp and age. Room-scoped meters do not treat building occupancy as room occupancy.
+
+Energy timestamps are persisted as canonical UTC source labels. The current I-BLEND import contract does not define whether each label is an interval start or end, so the stored label is used as the conservative as-of cutoff. This convention is explicit in the forecast and alignment responses.
+
+Forecast training remains meter-specific, preserving separate main and UPS meter boundaries. The current baseline model is unchanged. Training evaluates a separate occupancy-aware Random Forest using prior-hour occupancy, occupancy change, and a six-hour occupancy mean; those features are shifted before each target hour. Evaluation uses the existing chronological 70/15/15 partitions, reports baseline and occupancy-aware MAE/RMSE/MAPE/WAPE on the same matched rows, and reports matched/unmatched observation counts. MAPE excludes near-zero actuals. The occupancy-aware alternative is not activated automatically; forecasts continue using the registered baseline model because there is no future occupancy profile to support a 24-hour forecast. The UI identifies this distinction.
+
+Anomaly screening adds an occupancy-conditioned historical comparison when at least four prior same-meter, same-local-hour, same-weekday readings have comparable observed occupancy (within the larger of two people or 20%). Otherwise the existing energy-only seasonal comparison remains in use and the result reports that occupancy evidence or comparable history was insufficient. Zero occupancy is compared as a count and is never used as a divisor.
+
+Recommendation evidence uses the same causal ten-minute alignment for building meters. Building occupancy is not applied to room meters. A zero count is presented as evidence for investigation, not proof that a building was empty. Savings remain based on the existing measured-energy baseline and are not extrapolated.
+
+Historical weather observations are not included in training: the available weather records are from 2018 and do not overlap the energy/occupancy history ending in 2017. No timetable or academic-calendar records are invented or required for these occupancy features.

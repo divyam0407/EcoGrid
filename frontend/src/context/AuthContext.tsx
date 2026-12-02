@@ -30,6 +30,7 @@ interface AuthContextType {
   login: (email: string, password: string) => Promise<void>;
   register: (name: string, email: string, password: string, orgName: string, industryType?: string) => Promise<void>;
   switchOrganization: (organizationId: string) => Promise<void>;
+  refreshUser: () => Promise<void>;
   logout: () => void;
 }
 
@@ -90,6 +91,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser((current) => ({ ...current!, ...res.data.user, organizations: current?.organizations || [] }));
   };
 
+  const refreshUser = async () => {
+    const res = await api.get('/auth/me');
+    setUser(res.data.user);
+  };
+
   const logout = () => {
     void api.post('/auth/logout').catch(() => undefined);
     localStorage.removeItem('ecogrid_token');
@@ -107,6 +113,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         login,
         register,
         switchOrganization,
+        refreshUser,
         logout,
       }}
     >

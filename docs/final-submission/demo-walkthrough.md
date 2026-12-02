@@ -1,6 +1,6 @@
 # EcoGrid F4 presenter walkthrough (8–12 minutes)
 
-This guide uses the local synthetic `ecogrid_demo` environment. It does not connect to a physical meter or production database. Use the local demo credentials already documented in the project’s setup instructions; passwords are intentionally not copied into the submission package.
+This guide uses the local synthetic `ecogrid_demo` environment. It does not connect to a physical meter or production database. Use the local demo credentials documented in the [project demo-data guide](../demo-data.md); passwords are intentionally not copied into the submission package.
 
 ## Before the presentation
 

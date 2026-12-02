@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, RefreshCw, Search, ShieldCheck, XCircle, ClipboardList, Zap, DollarSign, Clock3 } from 'lucide-react';
 import api from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import { formatMoney } from '../../utils/currency';
 
 type Recommendation = { id: string; title: string; description: string; recommendationType: string; priority: string; status: string; confidence: number; estimatedEnergySavingKwh: string | null; estimatedCostSaving: string | null; financialEstimateAvailable: boolean; calculationPeriodStart?: string; calculationPeriodEnd?: string; calculationMethod?: string; assumptions?: any; limitations?: any; priorityRationale?: any; evidence?: any; building?: { name: string }; meter?: { meterName: string }; room?: { roomNumber: string }; assignedUser?: { name: string }; generationSource: string; createdAt: string };
 const activeStatuses = ['NEW','UNDER_REVIEW','APPROVED','IN_PROGRESS'];
@@ -17,7 +18,7 @@ export const Recommendations: React.FC = () => {
   const refresh = async () => { setRefreshing(true); setError(''); try { await api.post('/recommendations/refresh', {}); await load(); } catch (e: any) { setError(e.response?.data?.error || 'Analysis refresh failed.'); } finally { setRefreshing(false); } };
   const statusUpdate = async (r: Recommendation, next: string) => { const reason = ['REJECTED','DISMISSED'].includes(next) ? window.prompt(`Reason for ${next.toLowerCase()}:`) : undefined; if (['REJECTED','DISMISSED'].includes(next) && !reason?.trim()) return; let approvedSavingsTargetKwh: number | undefined; if (next === 'APPROVED') { const target = window.prompt('Approved savings target in kWh (leave blank if no target is set):', r.estimatedEnergySavingKwh || ''); if (target === null) return; if (target.trim()) { approvedSavingsTargetKwh = Number(target); if (!Number.isFinite(approvedSavingsTargetKwh) || approvedSavingsTargetKwh < 0) { setError('Approved savings target must be a non-negative kWh value.'); return; } } } setBusy(true); try { await api.put(`/recommendations/${r.id}/status`, { status: next, ...(reason ? { reason } : {}), ...(approvedSavingsTargetKwh !== undefined ? { approvedSavingsTargetKwh } : {}) }); await load(); if (selected?.id === r.id) await detail(r.id); } catch (e: any) { setError(e.response?.data?.error || 'Status update failed.'); } finally { setBusy(false); } };
   const addNote = async () => { if (!selected || !note.trim()) return; setBusy(true); try { await api.post(`/recommendations/${selected.id}/notes`, { note }); setNote(''); await detail(selected.id); } catch (e: any) { setError(e.response?.data?.error || 'Note could not be saved.'); } finally { setBusy(false); } };
-  const money = (amount: string | null) => amount === null ? 'Unavailable' : `${currency} ${Number(amount).toLocaleString(undefined,{maximumFractionDigits:2})}`;
+  const money = (amount: string | null) => amount === null ? 'Unavailable' : formatMoney(Number(amount), currency);
   const active = summary?.totals?.activeOpportunities ?? 0; const potentialEnergy = Number(summary?.totals?.potentialEnergyKwh || 0); const pricedCount = summary?.totals?.pricedRecommendationCount || 0;
 
   return <div className="space-y-6">

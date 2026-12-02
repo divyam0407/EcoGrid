@@ -210,6 +210,11 @@ export const AnomalyDetection: React.FC = () => {
             </div>
 
             <p className="text-xs text-slate-300 mb-3">{a.description}</p>
+            <p className="mb-3 text-[11px] text-sky-200">Occupancy evidence: {a.occupancyContext?.status === 'OCCUPANCY_ADJUSTED'
+              ? `${a.occupancyContext.occupancy_count} people observed (${a.occupancyContext.match?.toLowerCase()} match, ${Math.round((a.occupancyContext.age_ms || 0) / 60000)} min old); compared with prior readings at similar occupancy.`
+              : a.occupancyContext?.status === 'INSUFFICIENT_OCCUPANCY_COMPARABLE_HISTORY'
+                ? `${a.occupancyContext.occupancy_count} people observed, but not enough comparable history to adjust the baseline.`
+                : 'No valid building occupancy match; this alert uses the existing energy-only baseline.'}</p>
 
             {/* Metrics Breakdown */}
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 bg-slate-850 p-2.5 rounded-lg border border-slate-800 text-xs mb-3 font-mono">

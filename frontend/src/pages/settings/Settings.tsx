@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 
 export const Settings: React.FC = () => {
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const [activeTab, setActiveTab] = useState<'profile' | 'buildings' | 'tariffs' | 'members' | 'subscription'>('profile');
 
   // Profile Form
@@ -154,8 +154,9 @@ export const Settings: React.FC = () => {
           name: orgName,
           industryType: industry,
           timezone,
-          currency,
+          currency: currency.trim().toUpperCase(),
         });
+        await refreshUser();
         setSaveSuccess(true);
         setTimeout(() => setSaveSuccess(false), 3000);
       }
@@ -311,9 +312,11 @@ export const Settings: React.FC = () => {
                 <input
                   type="text"
                   value={currency}
-                  onChange={(e) => setCurrency(e.target.value)}
+                  maxLength={3}
+                  onChange={(e) => setCurrency(e.target.value.replace(/[^a-z]/gi, '').slice(0, 3).toUpperCase())}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white font-mono"
                 />
+                <p className="mt-1 text-xs text-slate-400">Three-letter ISO code. INR displays as ₹. Monetary estimates require a configured tariff.</p>
               </div>
             </div>
 

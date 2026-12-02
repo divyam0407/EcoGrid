@@ -70,6 +70,32 @@ class A8ForecastingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             DemandForecastingEngine().train_and_evaluate(self.readings(5))
 
+    def test_occupancy_comparison_uses_chronological_complete_rows_and_reports_coverage(self):
+        rows = self.readings(55)
+        for i, row in enumerate(rows):
+            if i % 19 == 0:
+                row.update(occupancy_count=None, occupancy_match="UNMATCHED")
+            else:
+                row.update(occupancy_count=10 + (i % 12), occupancy_match="EXACT" if i % 2 else "PREVIOUS", occupancy_age_ms=0 if i % 2 else 60_000)
+        metrics, _ = DemandForecastingEngine("baseline", "UTC").train_and_evaluate(rows)
+        result = metrics["occupancy_comparison"]
+        self.assertTrue(result["available"])
+        self.assertGreater(result["matched_observations"], 0)
+        self.assertGreater(result["unmatched_observations"], 0)
+        self.assertLess(result["matched_percent"], 100)
+        self.assertIn("test", result["occupancy_aware"])
+        self.assertIn("test", result["baseline"])
+        self.assertLess(metrics["train_period"][1], metrics["validation_period"][0])
+        self.assertLess(metrics["validation_period"][1], metrics["test_period"][0])
+
+    def test_occupancy_features_are_lagged_and_never_use_target_or_future_observation(self):
+        rows = self.readings(40)
+        rows[250]["occupancy_count"] = 999
+        rows[250]["occupancy_match"] = "EXACT"
+        hourly, _ = prepare_hourly(rows, "UTC")
+        self.assertNotEqual(hourly.loc[250, "occupancy_lag_1h"], 999)
+        self.assertEqual(hourly.loc[251, "occupancy_lag_1h"], 999)
+
     def test_model_artifact_is_versioned_and_organization_scoped(self):
         token = _import_service_token()
         if not token:

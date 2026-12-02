@@ -1,14 +1,25 @@
 sequenceDiagram
-  participant B as Browser UI
+  participant B as React browser
   participant E as Express API
-  participant P as Prisma/PostgreSQL
-  participant F as FastAPI service
+  participant W as Forecast worker
+  participant P as Prisma
+  participant D as PostgreSQL
+  participant F as Python FastAPI
+  participant A as External model artifacts
   B->>E: Authenticated request + active organization
-  E->>E: Verify session, membership, role/entitlement
   E->>P: Read organization-scoped inputs
-  P-->>E: Readings/configuration
-  E->>F: Analytical request (service configuration)
-  F-->>E: Forecast, detection or optimization result
-  E->>P: Persist validated output/evidence
-  P-->>E: Persisted record
-  E-->>B: Response for UI
+  P->>D: SQL read through Prisma
+  D-->>P: Readings and configuration
+  P-->>E: Inputs
+  E->>F: Analytical request (forecast / anomaly / optimize)
+  F-->>E: Prediction, evidence or dispatch result
+  E->>P: Persist validated result
+  P->>D: SQL write through Prisma
+  D-->>P: Persisted record
+  E-->>B: Application response
+  W->>P: Poll and claim queued model
+  P->>D: Read queue / update lifecycle state
+  W->>F: POST model training request
+  F->>A: Save trained model artifact
+  F-->>W: Artifact path, hash and metrics
+  W->>P: Persist model lifecycle and provenance

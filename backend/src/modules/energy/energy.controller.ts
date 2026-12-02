@@ -305,18 +305,26 @@ export const getEnergyReadings = async (req: Request, res: Response) => {
       if (endDate) where.timestamp.lte = new Date(String(endDate));
     }
 
-    const readings = await prisma.energyReading.findMany({
-      where,
-      orderBy: { timestamp: 'asc' },
-      take: limit ? parseInt(String(limit), 10) : 500,
-      include: {
-        building: { select: { id: true, name: true } },
-        meter: { select: { id: true, meterName: true } },
-        room: { select: { id: true, roomNumber: true } },
-      },
-    });
+    const requestedLimit = limit ? parseInt(String(limit), 10) : 500;
+    const requestedSkip = req.query.skip ? parseInt(String(req.query.skip), 10) : 0;
+    const take = Number.isFinite(requestedLimit) ? Math.min(1000, Math.max(1, requestedLimit)) : 500;
+    const skip = Number.isFinite(requestedSkip) ? Math.min(2_147_483_647, Math.max(0, requestedSkip)) : 0;
+    const [readings, total] = await Promise.all([
+      prisma.energyReading.findMany({
+        where,
+        orderBy: { timestamp: 'asc' },
+        skip,
+        take,
+        include: {
+          building: { select: { id: true, name: true } },
+          meter: { select: { id: true, meterName: true } },
+          room: { select: { id: true, roomNumber: true } },
+        },
+      }),
+      prisma.energyReading.count({ where }),
+    ]);
 
-    return res.json({ count: readings.length, readings });
+    return res.json({ count: readings.length, total, skip, limit: take, readings });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }
@@ -409,7 +417,7 @@ export const getEnergySummary = async (req: Request, res: Response) => {
       solarGenerationKwh: Math.round(totalSolarKwh),
       gridConsumptionKwh: Math.round(Math.max(0, totalKwh - totalSolarKwh)),
       activeAnomaliesCount: activeAnomalies,
-      potentialSavingsCost: Math.round(potentialSavings),
+      potentialSavingsCost: tariffs.length > 0 && recommendations.length > 0 ? Math.round(potentialSavings) : null,
       currency: organization?.currency || null,
     });
   } catch (error: any) {

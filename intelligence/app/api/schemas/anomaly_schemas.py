@@ -17,6 +17,10 @@ class AnomalyReading(BaseModel):
     scheduled_classes: Optional[int] = None
     schedule_data_available: Optional[bool] = None
     calendar_data_available: Optional[bool] = None
+    occupancy_count: Optional[int] = None
+    occupancy_timestamp: Optional[str] = None
+    occupancy_age_ms: Optional[int] = None
+    occupancy_match: Optional[str] = None
 
 class AnomalyDetectionRequest(BaseModel):
     method: str = "combined"  # z_score, isolation_forest, combined
@@ -40,6 +44,7 @@ class DetectedAnomaly(BaseModel):
     quality_status: Optional[str] = None
     interval_minutes: Optional[int] = None
     operational_context: Optional[dict] = None
+    occupancy_context: Optional[dict] = None
     detection_method: str
     description: str
     suggested_action: Optional[str] = None

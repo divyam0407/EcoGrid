@@ -38,6 +38,18 @@ class AnomalyDetectionEngine:
                     seasonal = seasonal[seasonal[context_column] == row.get(context_column)]
             if len(seasonal) < 4:
                 continue
+            occupancy_available = (pd.notna(row.get("occupancy_count")) and int(row.get("occupancy_count")) >= 0 and
+                                   row.get("occupancy_match") in ("EXACT", "PREVIOUS"))
+            occupancy_conditioned = False
+            if occupancy_available:
+                if "occupancy_count" in seasonal.columns:
+                    available_history = seasonal[pd.to_numeric(seasonal.occupancy_count, errors="coerce").notna()]
+                    people = float(row.get("occupancy_count"))
+                    tolerance = max(2.0, abs(people) * 0.20)
+                    comparable = available_history[(available_history.occupancy_count.astype(float) - people).abs() <= tolerance]
+                    if len(comparable) >= 4:
+                        seasonal = comparable
+                        occupancy_conditioned = True
             vals = seasonal.consumption_kwh.to_numpy(dtype=float)
             median = float(np.median(vals))
             mad = float(np.median(np.abs(vals - median)))
@@ -75,8 +87,21 @@ class AnomalyDetectionEngine:
                     "scheduled_classes": int(row.get("scheduled_classes")) if pd.notna(row.get("scheduled_classes")) else None,
                     "calendar_data_available": bool(row.get("calendar_data_available")) if pd.notna(row.get("calendar_data_available")) else None,
                     "schedule_data_available": bool(row.get("schedule_data_available")) if pd.notna(row.get("schedule_data_available")) else None,
+                    "occupancy_count": int(row.occupancy_count) if occupancy_available else None,
+                    "occupancy_match": row.get("occupancy_match") if occupancy_available else None,
                 },
-                "description": f"Observed {observed:.2f} kWh vs prior same-local-hour weekday median {median:.2f} kWh; robust deviation {score:.2f} MAD units using {len(seasonal)} historical readings.",
+                "occupancy_context": {
+                    "available": bool(occupancy_available),
+                    "occupancy_count": int(row.occupancy_count) if occupancy_available else None,
+                    "timestamp": row.get("occupancy_timestamp") if occupancy_available else None,
+                    "age_ms": int(row.occupancy_age_ms) if occupancy_available and pd.notna(row.get("occupancy_age_ms")) else None,
+                    "match": row.get("occupancy_match") if occupancy_available else None,
+                    "conditioned_baseline": occupancy_conditioned,
+                    "baseline_occupancy_count": float(seasonal.occupancy_count.median()) if occupancy_conditioned else None,
+                    "status": "OCCUPANCY_ADJUSTED" if occupancy_conditioned else "INSUFFICIENT_OCCUPANCY_COMPARABLE_HISTORY" if occupancy_available else "OCCUPANCY_UNAVAILABLE",
+                },
+                "description": (f"Observed {observed:.2f} kWh vs prior same-local-hour weekday median {median:.2f} kWh; robust deviation {score:.2f} MAD units using {len(seasonal)} historical readings" +
+                                (f" comparable at occupancy {int(row.occupancy_count)} (baseline median {seasonal.occupancy_count.median():.1f})." if occupancy_conditioned else "; occupancy-matched history is insufficient." if occupancy_available else "; occupancy observation is unavailable.")),
                 "suggested_action": None,
             })
         return anomalies

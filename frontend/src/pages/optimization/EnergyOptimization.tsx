@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Activity, AlertCircle, RefreshCw, ShieldCheck } from 'lucide-react';
 import api from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import { formatMoney } from '../../utils/currency';
 
 type Building = { id: string; name: string; solar: { id: string }[]; batteries: { id: string }[] };
 type Result = { feasible: boolean; solver_status: string; data_status: string; currency: string | null;
@@ -47,7 +48,7 @@ export const EnergyOptimization: React.FC = () => {
     finally { setLoading(false); }
   };
 
-  const money = (value: number | null | undefined) => value == null ? 'Unavailable' : `${result?.currency || ''} ${value.toFixed(2)}`.trim();
+  const money = (value: number | null | undefined) => value == null ? 'Unavailable' : formatMoney(value, result?.currency);
 
   return <div className="space-y-6">
     <header className="flex flex-wrap items-center justify-between gap-4">

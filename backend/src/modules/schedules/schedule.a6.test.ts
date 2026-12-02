@@ -2,6 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs/promises';
 import path from 'path';
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import app from '../../app';
 import { config, prisma } from '../../config';
@@ -18,13 +19,14 @@ const roleAuth = (role: string, organizationId = orgA?.id) => {
 before(async () => {
   const db = new URL(process.env.DATABASE_URL || '');
   if (db.pathname !== '/ecogrid_a6_test') throw new Error('A6 integration tests are restricted to ecogrid_a6_test.');
-  orgA = await prisma.organization.create({ data: { name: 'A6 test org A', timezone: 'UTC' } });
+  orgA = await prisma.organization.create({ data: { name: 'IIIT Delhi A6 test org A', timezone: 'Asia/Kolkata' } });
   orgB = await prisma.organization.create({ data: { name: 'A6 test org B', timezone: 'UTC' } });
   user = await prisma.user.create({ data: { name: 'A6 tester', email: `a6-${Date.now()}@example.invalid`, passwordHash: 'not-used' } });
   viewer = await prisma.user.create({ data: { name: 'A6 viewer', email: `a6-viewer-${Date.now()}@example.invalid`, passwordHash: 'not-used' } });
   await prisma.organizationMember.create({ data: { organizationId: orgA.id, userId: user.id, role: 'ORG_ADMIN', status: 'ACTIVE' } });
   await prisma.organizationMember.create({ data: { organizationId: orgA.id, userId: viewer.id, role: 'VIEWER', status: 'ACTIVE' } });
-  buildingA = await prisma.building.create({ data: { organizationId: orgA.id, name: 'A6 test building' } });
+  buildingA = await prisma.building.create({ data: { organizationId: orgA.id, name: 'Academic Building', externalId: 'IBLEND_ACB' } });
+  await prisma.organizationSubscription.create({data:{organizationId:orgA.id,planKey:'ENTERPRISE',status:'LEGACY'}});
   roomA = await prisma.room.create({ data: { organizationId: orgA.id, buildingId: buildingA.id, roomNumber: 'A6-101' } });
   meterA = await prisma.meter.create({ data: { organizationId: orgA.id, buildingId: buildingA.id, roomId: roomA.id, meterName: 'A6 test meter' } });
   meterBuilding = await prisma.meter.create({ data: { organizationId: orgA.id, buildingId: buildingA.id, meterName: 'A6 building feeder', meterType: 'MAIN_FEEDER' } });
@@ -44,6 +46,9 @@ after(async () => {
     for (const record of sourceFiles) {
       const allowed = orgA?.id ? path.resolve(config.importStorageDir, 'operational', orgA.id) : '';
       if (record.storagePath.startsWith(`${allowed}${path.sep}`)) await fs.unlink(record.storagePath).catch(() => undefined);
+      const resumable = path.resolve(config.importStorageDir, 'resumable');
+      const candidate = path.resolve(record.storagePath);
+      if (candidate.startsWith(`${resumable}${path.sep}`) && /^[0-9a-f-]{36}-[0-9a-f-]{36}\.csv\.part$/i.test(path.basename(candidate))) await fs.unlink(candidate).catch(() => undefined);
     }
     if (orgA?.id) await fs.rm(path.resolve(config.importStorageDir, 'operational', orgA.id), { recursive: true, force: true });
   }
@@ -99,6 +104,117 @@ test('timetable CSV records provenance, row rejections, and idempotent retry', a
   assert.equal(retry.status, 200); assert.equal(((await retry.json()) as any).duplicate, true);
   const rejected = await fetch(`${base}/schedules/imports/${result.batch.id}/rejected.csv`, { headers: auth() });
   assert.equal(rejected.status, 200); assert.match(await rejected.text(), /Room mapping not found/);
+});
+
+test('independent multi-file occupancy import preserves building granularity, provenance, retries and energy records', async () => {
+  const boysBuilding=await prisma.building.create({data:{organizationId:orgA.id,name:"Boys' Dormitory Building",externalId:'IBLEND_BH'}});
+  const foreignBuilding=await prisma.building.create({data:{organizationId:orgB.id,name:'Foreign private building'}});
+  const [inspection,energyBefore]=await Promise.all([
+    fetch(`${base}/imports/profiles/iblend/occupancy/inspect`,{method:'POST',headers:{...auth(),'content-type':'application/json'},body:JSON.stringify({files:[
+      {clientId:'filename-acb',name:'academic_building_occupancy.csv',headers:['timestamp','occupancy_count'],samples:[{timestamp:'2016-05-01 09:00:00',occupancy_count:'245'}]},
+      {clientId:'content-bh',name:'campus-occupancy.csv',headers:['time','building_code','count'],samples:[{time:'2016-05-01 09:00:00',building_code:'BH',count:'12'}]},
+      {clientId:'unknown',name:'occupancy.csv',headers:['timestamp','occupancy_count'],samples:[{timestamp:'2016-05-01 09:00:00',occupancy_count:'1'}]},
+    ]})}),
+    prisma.energyReading.create({data:{organizationId:orgA.id,meterId:meterA.id,buildingId:buildingA.id,timestamp:new Date('2016-05-01T00:00:00Z'),consumptionKwh:2.5,intervalMinutes:60,dataSource:'A6_PRESERVE_FIXTURE',qualityStatus:'VALIDATED'}}),
+  ]);
+  assert.equal(inspection.status,200);const inspected:any=await inspection.json();
+  assert.equal(inspected.files.find((file:any)=>file.clientId==='filename-acb').buildingCode,'ACB');
+  assert.equal(inspected.files.find((file:any)=>file.clientId==='filename-acb').detection.valueColumn,'occupancy_count');
+  assert.equal(inspected.files.find((file:any)=>file.clientId==='content-bh').buildingCode,'BH');
+  assert.equal(inspected.files.find((file:any)=>file.clientId==='unknown').buildingCode,undefined);
+
+  const fixture=`${(await fs.readFile(path.resolve(__dirname,'../../../../datasets/importers/tests/fixtures/iblend_occupancy_sample.csv'),'utf8')).trim()}\nnot-a-timestamp,42\n,7\n2016-05-01 12:10:00,1.5`;
+  const second='time,count\n2016-05-01 09:00:00,99\n2016-05-01 09:10:00,101';
+  const files=[
+    {name:'academic_building_occupancy.csv',content:fixture,mapping:{buildingId:buildingA.id,sourceBuildingCode:'ACB',timestampColumn:'timestamp',valueColumn:'occupancy_count',timezone:'Asia/Kolkata',timestampFormat:'LOCAL_DATETIME',sourceLicense:'Fixture attribution',sourceUrl:'https://example.test/occupancy'}},
+    {name:'campus-occupancy.csv',content:second,mapping:{buildingId:boysBuilding.id,sourceBuildingCode:'BH',timestampColumn:'time',valueColumn:'count',timezone:'Asia/Kolkata',timestampFormat:'LOCAL_DATETIME',sourceLicense:'Fixture attribution',sourceUrl:'https://example.test/occupancy'}},
+  ];
+  const stageFiles=async(items:any[])=>{
+    const create=await fetch(`${base}/imports/sessions`,{method:'POST',headers:{...auth(),'content-type':'application/json'},body:JSON.stringify({datasetType:'IBLEND_OCCUPANCY',files:items.map(file=>({name:file.name,sizeBytes:Buffer.byteLength(file.content),mapping:file.mapping}))})});
+    assert.equal(create.status,201,await create.clone().text());const session:any=await create.json();
+    for(let i=0;i<items.length;i++){
+      const bytes=Buffer.from(items[i].content);const file=session.files[i];const digest=crypto.createHash('sha256').update(bytes).digest('hex');
+      const uploaded=await fetch(`${base}/imports/sessions/${session.sessionId}/files/${file.fileId}/chunks`,{method:'PUT',headers:{...auth(),'content-type':'application/octet-stream','content-range':`bytes 0-${bytes.length-1}/${bytes.length}`,'x-chunk-sha256':digest},body:bytes});
+      assert.equal(uploaded.status,200,await uploaded.clone().text());
+    }
+    const validation=await fetch(`${base}/imports/sessions/${session.sessionId}/validate`,{method:'POST',headers:auth()});assert.equal(validation.status,200,await validation.clone().text());
+    const validationBody:any=await validation.json();return {sessionId:session.sessionId,files:session.files,validation:validationBody};
+  };
+
+  const staged=await stageFiles(files);assert.equal(staged.validation.ready,true);assert.equal(staged.validation.files[0].invalidCount,3);assert.equal(staged.validation.files[0].missingCount,2);
+  assert.equal(staged.validation.files[0].preview[0].timestampUtc,'2016-05-01T03:30:00.000Z');
+  const foreignCreate=await fetch(`${base}/imports/sessions`,{method:'POST',headers:{...auth(),'content-type':'application/json'},body:JSON.stringify({datasetType:'IBLEND_OCCUPANCY',files:[{name:'foreign.csv',sizeBytes:20,mapping:{...files[0].mapping,buildingId:foreignBuilding.id}}]})});
+  assert.equal(foreignCreate.status,400);
+  const confirmed=await fetch(`${base}/imports/sessions/${staged.sessionId}/confirm`,{method:'POST',headers:{...auth(),'content-type':'application/json'},body:'{}'});
+  assert.equal(confirmed.status,201,await confirmed.clone().text());const imported:any=await confirmed.json();
+  assert.equal(imported.summary.inserted,4);assert.equal(imported.summary.rejected,5);
+  const records=await prisma.occupancyRecord.findMany({where:{batchId:imported.batch.id},orderBy:[{buildingId:'asc'},{timestamp:'asc'}]});
+  assert.equal(records.length,4);assert.ok(records.every(record=>record.granularity==='BUILDING_LEVEL'&&record.roomId===null&&record.sourceType==='WIFI_ASSOCIATION'&&record.dataSource==='IBLEND_REAL_WORLD'));
+  const academic=records.filter(record=>record.buildingId===buildingA.id);assert.equal(academic.length,2);assert.equal(academic[0].occupancyCount,245);assert.equal(academic[0].sourceLocalTime,'2016-05-01 09:00:00');assert.equal(academic[0].timestamp.toISOString(),'2016-05-01T03:30:00.000Z');
+  assert.equal(records.filter(record=>record.buildingId===boysBuilding.id).length,2);
+  assert.equal(await prisma.energyReading.count({where:{id:energyBefore.id}}),1);
+  const batch=await prisma.dataImportBatch.findUnique({where:{id:imported.batch.id},include:{files:true,rejectedRows:true}});
+  assert.equal(batch?.files.length,2);assert.ok(batch?.files.every(file=>file.sha256.length===64&&file.sizeBytes>0&&file.fieldName==='occupancy'));
+  assert.equal(batch?.rejectedRows.length,5);assert.ok(batch?.rejectedRows.some(row=>row.rowNumber===4&&/Missing occupancy/.test(row.reason)));
+  assert.ok(batch?.rejectedRows.some(row=>row.rowNumber===7&&/Missing occupancy/.test(row.reason)));
+  assert.ok(batch?.rejectedRows.filter(row=>/whole number/.test(row.reason)).length===2);
+
+  const retry=await stageFiles(files);const duplicate=await fetch(`${base}/imports/sessions/${retry.sessionId}/confirm`,{method:'POST',headers:{...auth(),'content-type':'application/json'},body:'{}'});
+  assert.equal(duplicate.status,200);assert.equal(((await duplicate.json()) as any).duplicate,true);assert.equal(await prisma.occupancyRecord.count({where:{organizationId:orgA.id,dataSource:'IBLEND_REAL_WORLD'}}),4);
+
+  const overlap=await stageFiles([{...files[0],name:'academic_building_occupancy-retry.csv',content:'timestamp,occupancy_count\n2016-05-01 09:00:00,999'}]);
+  const overlapResult=await fetch(`${base}/imports/sessions/${overlap.sessionId}/confirm`,{method:'POST',headers:{...auth(),'content-type':'application/json'},body:'{}'});assert.equal(overlapResult.status,201);const overlapBatch:any=await overlapResult.json();
+  assert.equal(overlapBatch.summary.inserted,0);assert.equal(overlapBatch.summary.duplicates,1);assert.equal(await prisma.occupancyRecord.count({where:{organizationId:orgA.id,dataSource:'IBLEND_REAL_WORLD'}}),4);
+  assert.equal(await prisma.energyReading.count({where:{id:energyBefore.id}}),1);
+  const summary=await fetch(`${base}/imports/occupancy/summary`,{headers:auth()});assert.equal(summary.status,200);const summaryBody:any=await summary.json();assert.equal(summaryBody.totalRecords,4);assert.ok(summaryBody.batches.length>=2);
+
+  const failed=await stageFiles([{name:'needs-manual-columns.csv',content:'recorded_at,people_count\n2016-05-02 09:00:00,15',mapping:{...files[0].mapping,timestampColumn:'timestamp',valueColumn:'occupancy_count'}}]);
+  assert.equal(failed.validation.ready,false);assert.deepEqual(failed.validation.files[0].missingColumns,['timestamp','occupancy_count']);
+  const independent=await stageFiles([{name:'independent-good.csv',content:'time,count\n2016-05-02 09:10:00,25',mapping:{...files[1].mapping}}]);assert.equal(independent.validation.ready,true);
+  const independentImport=await fetch(`${base}/imports/sessions/${independent.sessionId}/confirm`,{method:'POST',headers:{...auth(),'content-type':'application/json'},body:'{}'});assert.equal(independentImport.status,201);assert.equal(((await independentImport.json()) as any).summary.inserted,1);
+  const corrected=await fetch(`${base}/imports/sessions/${failed.sessionId}/files/${failed.files[0].fileId}/mapping`,{method:'PATCH',headers:{...auth(),'content-type':'application/json'},body:JSON.stringify({...files[0].mapping,timestampColumn:'recorded_at',valueColumn:'people_count'})});assert.equal(corrected.status,200);
+  const revalidated=await fetch(`${base}/imports/sessions/${failed.sessionId}/validate`,{method:'POST',headers:auth()});assert.equal(revalidated.status,200);assert.equal(((await revalidated.json()) as any).ready,true);
+  const retried=await fetch(`${base}/imports/sessions/${failed.sessionId}/confirm`,{method:'POST',headers:{...auth(),'content-type':'application/json'},body:'{}'});assert.equal(retried.status,201);assert.equal(((await retried.json()) as any).summary.inserted,1);
+  assert.equal(await prisma.occupancyRecord.count({where:{organizationId:orgA.id,dataSource:'IBLEND_REAL_WORLD'}}),6);
+  assert.equal(await prisma.energyReading.count({where:{id:energyBefore.id}}),1);
+});
+
+test('I-BLEND daily calendar mapping preserves source metadata without creating timetable rows', async () => {
+  const text = 'Date,working_day,activity\n2016-05-01,0,Sunday\n2016-05-02,1,Teaching day';
+  const form = csvFile(text, 'iblend-calendar-fixture.csv');
+  form.set('fieldMapping', JSON.stringify({ date: 'Date', working_day: 'working_day', activity: 'activity' }));
+  const response = await fetch(`${base}/schedules/calendar/import`, { method: 'POST', headers: auth(), body: form });
+  assert.equal(response.status, 201);
+  const imported: any = await response.json();
+  assert.equal(imported.importedCount, 2);
+  assert.equal(imported.rejectedCount, 0);
+
+  const events = await prisma.academicCalendarEvent.findMany({ where: { importBatchId: imported.batch.id }, orderBy: { startDatetime: 'asc' } });
+  assert.equal(events.length, 2);
+  assert.equal(events[0].title, 'Sunday');
+  assert.equal(events[0].eventType, 'SPECIAL_EVENT');
+  assert.equal(events[0].timezone, 'Asia/Kolkata');
+  assert.equal(events[0].startDatetime.toISOString(), '2016-04-30T18:30:00.000Z');
+  assert.equal(events[0].endDatetime.toISOString(), '2016-05-01T18:30:00.000Z');
+  assert.equal(events[1].eventType, 'SPECIAL_EVENT');
+  assert.equal(await prisma.operationalSchedule.count({ where: { importBatchId: imported.batch.id } }), 0);
+
+  const batch = await prisma.dataImportBatch.findUnique({ where: { id: imported.batch.id }, include: { files: true } });
+  assert.equal(batch?.originalFilename, 'iblend-calendar-fixture.csv');
+  assert.match(batch?.fileSha256 || '', /^[a-f0-9]{64}$/);
+  assert.equal(batch?.files[0].sha256, batch?.fileSha256);
+  const mapping = JSON.parse(batch?.mappingJson || '{}');
+  assert.deepEqual(mapping.calendarSourceRows, [
+    { sourceRow: 2, date: '2016-05-01', working_day: '0', activity: 'Sunday' },
+    { sourceRow: 3, date: '2016-05-02', working_day: '1', activity: 'Teaching day' },
+  ]);
+
+  const retryForm = csvFile(text, 'iblend-calendar-fixture.csv');
+  retryForm.set('fieldMapping', JSON.stringify({ date: 'Date', working_day: 'working_day', activity: 'activity' }));
+  const retry = await fetch(`${base}/schedules/calendar/import`, { method: 'POST', headers: auth(), body: retryForm });
+  assert.equal(retry.status, 200);
+  assert.equal(((await retry.json()) as any).duplicate, true);
+  assert.equal(await prisma.academicCalendarEvent.count({ where: { importBatchId: imported.batch.id } }), 2);
 });
 
 test('calendar import, analysis scope, holiday energy, and observed occupancy are explicit', async () => {

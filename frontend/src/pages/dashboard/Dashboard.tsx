@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import api from '../../services/api';
+import { formatMoney } from '../../utils/currency';
 import {
   Zap,
   Activity,
@@ -191,7 +192,7 @@ export const Dashboard: React.FC = () => {
             <DollarSign className="w-4 h-4 text-blue-400" />
           </div>
           <div className="text-xl font-bold text-white">
-            {summary?.totalExpenditure != null ? `${summary?.currency || ''} ${summary.totalExpenditure.toLocaleString()}` : '—'}
+            {summary?.totalExpenditure != null ? formatMoney(summary.totalExpenditure, summary.currency) : 'Unavailable'}
           </div>
           <div className="text-[10px] text-slate-400 mt-1">Based on configured tariff</div>
         </div>
@@ -215,7 +216,7 @@ export const Dashboard: React.FC = () => {
             <Lightbulb className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-xl font-bold text-emerald-400">
-            {summary?.currency ? `${summary.currency} ` : ''}{summary?.potentialSavingsCost?.toLocaleString() ?? '—'}
+            {summary?.potentialSavingsCost != null ? formatMoney(summary.potentialSavingsCost, summary.currency) : 'Unavailable'}
           </div>
           <div className="text-[10px] text-emerald-300/80 mt-1">Priced A7 potential for its observed evidence window; not monthly</div>
         </div>

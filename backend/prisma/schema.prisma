@@ -38,6 +38,7 @@ model Organization {
   recommendationEvents RecommendationEvent[]
   recommendationMeasurements RecommendationMeasurement[]
   importBatches   DataImportBatch[]
+  weatherObservations WeatherObservation[]
   benchmarkRuns   BenchmarkEvaluationRun[]
   forecastModels  ForecastModel[]
   invitations     OrganizationInvitation[]
@@ -816,6 +817,7 @@ model DataImportBatch {
   rejectedRows     ImportRejectedRow[]
   schedules        OperationalSchedule[]
   calendarEvents   AcademicCalendarEvent[]
+  weatherObservations WeatherObservation[]
 
   @@unique([organizationId, requestFingerprint])
   @@index([organizationId, dataSource])
@@ -835,9 +837,42 @@ model ImportFile {
   createdAt        DateTime @default(now())
 
   batch DataImportBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  weatherObservations WeatherObservation[]
 
   @@index([batchId])
   @@index([sha256])
+}
+
+model WeatherObservation {
+  id                   String   @id @default(uuid())
+  organizationId       String
+  batchId              String
+  importFileId         String
+  stationId            String?
+  sourceKey            String
+  variable             String
+  timestamp            DateTime
+  sourceLocalTimestamp String
+  timezone             String
+  rawValue             String
+  rawUnit              String
+  normalizedValue      Float
+  normalizedUnit       String
+  qualityStatus        String   @default("VALIDATED")
+  sourceRow            Int
+  provenanceJson       String?
+  createdAt            DateTime @default(now())
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  batch        DataImportBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  importFile   ImportFile      @relation(fields: [importFileId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, sourceKey, timestamp, variable])
+  @@index([organizationId, timestamp])
+  @@index([organizationId, stationId, timestamp])
+  @@index([batchId])
+  @@index([importFileId])
+  @@index([organizationId, variable, timestamp])
 }
 
 model ImportRejectedRow {

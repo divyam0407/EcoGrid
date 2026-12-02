@@ -11,7 +11,7 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 from intelligence.app.core.forecasting.baseline import predict_baseline
-from intelligence.app.core.forecasting.preprocessing import KNOWN_FUTURE_FEATURES, make_supervised, prepare_hourly
+from intelligence.app.core.forecasting.preprocessing import KNOWN_FUTURE_FEATURES, OCCUPANCY_FEATURES, make_supervised, prepare_hourly
 
 BASELINES = ("last", "previous_day", "previous_week", "seasonal_median")
 MIN_HISTORY_HOURS = 24 * 28
@@ -110,6 +110,45 @@ class DemandForecastingEngine:
             comparison[candidate]["test"] = _metrics(test.consumption_kwh.to_numpy(), test_predictions)
         self.model = fitted_candidates.get(self.selected_model)
 
+        # Evaluate an occupancy-aware alternative on the same chronological split.
+        # Features are shifted by one hour in preprocessing, so no target-hour or
+        # future occupancy enters the model. Sparse occupancy remains unmatched.
+        occupancy_comparison: Dict[str, Any] = {"available": False, "reason": "No sufficiently complete causally aligned occupancy features were available."}
+        if all(column in usable.columns for column in OCCUPANCY_FEATURES):
+            complete = usable[OCCUPANCY_FEATURES].notna().all(axis=1)
+            occupancy_train = train.loc[complete.loc[train.index]]
+            occupancy_validation = validation.loc[complete.loc[validation.index]]
+            occupancy_test = test.loc[complete.loc[test.index]]
+            raw_valid = [r for r in raw_readings if r.get("quality_status") in (None, "VALIDATED", "MEASURED", "CALCULATED_INTERVAL")]
+            raw_matched = sum(1 for r in raw_valid if r.get("occupancy_match") in ("EXACT", "PREVIOUS") and r.get("occupancy_count") is not None)
+            occupancy_comparison = {
+                "available": len(occupancy_train) >= 30 and len(occupancy_validation) > 0 and len(occupancy_test) > 0,
+                "matched_observations": int(raw_matched), "unmatched_observations": int(max(0, len(raw_valid) - raw_matched)),
+                "matched_percent": float(raw_matched / len(raw_valid) * 100) if raw_valid else None,
+                "usable_train_rows": int(len(occupancy_train)), "usable_validation_rows": int(len(occupancy_validation)), "usable_test_rows": int(len(occupancy_test)),
+                "tolerance_minutes": 10, "causal_policy": "latest building-level observation at or before the stored energy timestamp; no future samples; occupancy features shifted one target hour",
+            }
+            if occupancy_comparison["available"]:
+                occ_features = [*self.feature_columns, *OCCUPANCY_FEATURES]
+                baseline_test = (fitted_candidates[self.selected_model].predict(occupancy_test[ self.feature_columns])
+                                 if self.selected_model in fitted_candidates else predict_baseline(self.selected_model, usable, occupancy_test))
+                validation_positions = validation.index.get_indexer(occupancy_validation.index)
+                baseline_validation = np.asarray(candidate_validation[self.selected_model])[validation_positions]
+                comparison_model = RandomForestRegressor(n_estimators=160, max_depth=14, min_samples_leaf=2, n_jobs=-1, random_state=42)
+                comparison_model.fit(occupancy_train[occ_features], occupancy_train.consumption_kwh)
+                occupancy_validation_predictions = comparison_model.predict(occupancy_validation[occ_features])
+                occupancy_comparison["baseline"] = {
+                    "validation": _metrics(occupancy_validation.consumption_kwh.to_numpy(), baseline_validation),
+                    "test": _metrics(occupancy_test.consumption_kwh.to_numpy(), baseline_test),
+                }
+                occupancy_comparison["occupancy_aware"] = {"validation": _metrics(occupancy_validation.consumption_kwh.to_numpy(), occupancy_validation_predictions)}
+                final_occ_model = RandomForestRegressor(n_estimators=160, max_depth=14, min_samples_leaf=2, n_jobs=-1, random_state=42)
+                occupancy_fit = pd.concat([occupancy_train, occupancy_validation])
+                final_occ_model.fit(occupancy_fit[occ_features], occupancy_fit.consumption_kwh)
+                occupancy_comparison["occupancy_aware"]["test"] = _metrics(occupancy_test.consumption_kwh.to_numpy(), final_occ_model.predict(occupancy_test[occ_features]))
+                occupancy_comparison["delta_test_mae_kwh"] = occupancy_comparison["occupancy_aware"]["test"]["mae"] - occupancy_comparison["baseline"]["test"]["mae"]
+                occupancy_comparison["test_result"] = "occupancy-aware lower MAE" if occupancy_comparison["delta_test_mae_kwh"] < 0 else "baseline equal or lower MAE"
+
         self.validation_interval = float(np.quantile(np.abs(validation.consumption_kwh.to_numpy() - candidate_validation[self.selected_model]), .9)) if len(validation) else None
         self.training_rows = fit_rows.sort_values("timestamp").copy()
         horizon_metrics = {}
@@ -148,7 +187,7 @@ class DemandForecastingEngine:
                         "train_period": [train.timestamp.iloc[0].isoformat(), train.timestamp.iloc[-1].isoformat()],
                         "validation_period": [validation.timestamp.iloc[0].isoformat(), validation.timestamp.iloc[-1].isoformat()],
                         "test_period": [test.timestamp.iloc[0].isoformat(), test.timestamp.iloc[-1].isoformat()],
-                        "quality": quality, "horizon_metrics": horizon_metrics}
+                        "quality": quality, "horizon_metrics": horizon_metrics, "occupancy_comparison": occupancy_comparison}
         return self.metrics, {"processed_df": usable, "features": features, "comparison": comparison}
 
     def generate_forecast(self, historical_df: pd.DataFrame, horizon_hours: int = 24, future_ops=None,

@@ -15,7 +15,7 @@ PostgreSQL is the configured primary database and Prisma is the schema/client la
 - `ElectricityTariff` → tariff periods; solar installation → solar readings; battery → battery readings.
 - `OptimizationRun` references organization/building. `Scenario` references organization and optionally building; its configuration/result are JSON strings. There is no direct schema foreign key from a scenario to an optimization run.
 
-The diagram is intentionally a focused view of these declared Prisma relationships, not an exhaustive schema dump. See `diagrams/08-database-er.mmd`; confirm any future schema edits against `backend/prisma/schema.prisma`.
+The diagram is intentionally a focused view of these declared Prisma relationships, not an exhaustive schema dump. See [the editable ER diagram](diagrams/08-database-er.mmd); confirm future schema edits against the [Prisma schema](../../backend/prisma/schema.prisma).
 
 ## Provenance and quality
 

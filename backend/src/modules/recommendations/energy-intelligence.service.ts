@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import crypto from 'crypto';
 import { prisma } from '../../config';
+import { alignOccupancy, DEFAULT_OCCUPANCY_TOLERANCE_MS } from '../forecasts/occupancy-alignment';
 
 const VALID_QUALITY = ['VALIDATED', 'MEASURED', 'CALCULATED_INTERVAL'];
 const EXCLUDED_OCCUPANCY = ['ESTIMATED', 'SCHEDULED'];
@@ -49,9 +50,10 @@ function tariffPeriodAt(reading: Reading, tariff: any, timezone: string): string
   const matches = tariff.periods.filter((p: any) => (p.dayType === 'ALL' || (p.dayType === 'WEEKEND' && local.weekend) || (p.dayType === 'WEEKDAY' && !local.weekend)) && timeWindow(p.startTime, p.endTime, local.time));
   return matches.length === 1 ? `${tariff.tariffName}: ${matches[0].periodName}` : null;
 }
-function observedOccupancy(reading: Reading, meter: any, records: any[]) {
-  const tolerance = Math.max(1, Number(reading.intervalMinutes || 60)) * 30000;
-  return records.filter(o => o.buildingId === reading.buildingId && (meter.roomId ? o.roomId === meter.roomId : !o.roomId) && !EXCLUDED_OCCUPANCY.includes(o.sourceType) && Math.abs(o.timestamp.getTime() - reading.timestamp.getTime()) <= tolerance).sort((a,b) => Math.abs(a.timestamp.getTime() - reading.timestamp.getTime()) - Math.abs(b.timestamp.getTime() - reading.timestamp.getTime()))[0] || null;
+function observedOccupancy(reading: Reading, meter: any, alignedByReading: Map<string, any>) {
+  if (meter.roomId) return null; // Building-level I-BLEND occupancy is not room occupancy.
+  const aligned = alignedByReading.get(reading.id);
+  return aligned?.occupancyMatch === 'UNMATCHED' ? null : aligned;
 }
 
 function classifyReading(reading: Reading, meter: any, schedules: any[], events: any[], timezone: string) {
@@ -64,10 +66,11 @@ function classifyReading(reading: Reading, meter: any, schedules: any[], events:
   return { local, outsideHours, holiday, scheduled };
 }
 
-function prepareCandidates(readings: Reading[], schedules: any[], events: any[], occupancies: any[], tariffs: any[], anomalies: any[], timezone: string, options: Options, now = new Date()): Opportunity[] {
+function prepareCandidates(readings: Reading[], schedules: any[], events: any[], occupancies: any[], tariffs: any[], anomalies: any[], timezone: string, options: Options, now = new Date(), alignedByReading?: Map<string, any>): Opportunity[] {
   const analysisStart = new Date(now.getTime() - options.analysisDays * 86400000);
   const baselineStart = new Date(analysisStart.getTime() - options.baselineDays * 86400000);
   const byMeter = new Map<string, Reading[]>();
+  const occupancyByReading = alignedByReading || new Map<string, any>(alignOccupancy(readings, occupancies, DEFAULT_OCCUPANCY_TOLERANCE_MS).map((row: any) => [row.id, row]));
   readings.forEach(r => { if (r.building.organizationId === r.organizationId && r.meter.organizationId === r.organizationId && r.meter.buildingId === r.buildingId && (!r.meter.roomId || (r.meter.room?.organizationId === r.organizationId && r.roomId === r.meter.roomId))) { const group = byMeter.get(r.meterId) || []; group.push(r); byMeter.set(r.meterId, group); } });
   const opportunities: Opportunity[] = [];
   for (const group of byMeter.values()) {
@@ -84,7 +87,7 @@ function prepareCandidates(readings: Reading[], schedules: any[], events: any[],
     const targetGroups = new Map<string, Reading[]>();
     for (const r of group.filter(x => x.timestamp >= analysisStart && x.timestamp < now)) {
       const c = contexts.get(r.id)!;
-      const observed = observedOccupancy(r, meter, occupancies);
+      const observed = observedOccupancy(r, meter, occupancyByReading);
       const observedPeople = observed && observed.occupancyCount > 0;
       // Observed occupancy is evidence against an idle-consumption claim; schedules alone never establish presence.
       if (observedPeople) continue;
@@ -118,12 +121,16 @@ function prepareCandidates(readings: Reading[], schedules: any[], events: any[],
         AFTER_HOURS_CONSUMPTION: 'Repeated readings outside stored room operating hours exceeded the comparable historical meter baseline.',
         REPEATED_OUTSIDE_SCHEDULE: 'Repeated readings outside scheduled windows exceeded the comparable historical meter baseline; schedule absence alone is not treated as waste.',
       };
-      opportunities.push({ category, readings: targetRows, deltas, baselineCount, days, limitations, reason: reasonMap[category], action: category === 'AFTER_HOURS_CONSUMPTION' ? 'Inspect shutdown practices and equipment schedules for the identified intervals before changing controls.' : category === 'HOLIDAY_CONSUMPTION' ? 'Confirm holiday exceptions and campus closures, then review the identified meter intervals with facilities staff.' : 'Check timetable completeness and observed occupancy before investigating the repeated meter draw.', effort: 'LOW' });
+      const zeroOccupancyCount = targetRows.filter(r => observedOccupancy(r, meter, occupancyByReading)?.occupancyCount === 0).length;
+      if (zeroOccupancyCount) limitations.add(`Building-level occupancy was observed as zero within the causal 10-minute window for ${zeroOccupancyCount} intervals. This is evidence for review, not proof the building was empty.`);
+      opportunities.push({ category, readings: targetRows, deltas, baselineCount, days, limitations,
+        reason: zeroOccupancyCount ? `${reasonMap[category]} ${zeroOccupancyCount} affected intervals had an observed building-level occupancy count of zero.` : reasonMap[category],
+        action: category === 'AFTER_HOURS_CONSUMPTION' ? 'Inspect shutdown practices and equipment schedules for the identified intervals before changing controls.' : category === 'HOLIDAY_CONSUMPTION' ? 'Confirm holiday exceptions and campus closures, then review the identified meter intervals with facilities staff.' : 'Check timetable completeness and observed occupancy before investigating the repeated meter draw.', effort: 'LOW' });
     }
 
     // Baseline outliers are investigation-only; they do not imply recoverable energy or savings.
     const normalRows = group.filter(r => {
-      const c = contexts.get(r.id)!; return r.timestamp >= analysisStart && r.timestamp < now && !c.holiday && !c.outsideHours && c.scheduled && !observedOccupancy(r, meter, occupancies)?.occupancyCount;
+      const c = contexts.get(r.id)!; return r.timestamp >= analysisStart && r.timestamp < now && !c.holiday && !c.outsideHours && c.scheduled && !observedOccupancy(r, meter, occupancyByReading)?.occupancyCount;
     });
     const abnormal = new Map<string, Reading[]>();
     for (const r of normalRows) {
@@ -180,7 +187,8 @@ export async function generateRecommendations(organizationId: string, userId: st
   ]);
   if (readings.length >= 50000) throw new Error('Analysis window exceeded 50,000 readings; reduce the analysis window before refreshing recommendations.');
   const scoredWeights = { energy: 0.3, financial: 0.2, evidence: 0.3, recurrence: 0.1, feasibility: 0.1 };
-  const candidates = prepareCandidates(readings, schedules, events, occupancy, tariffs, anomalies, org.timezone, options, now);
+  const occupancyByReading = new Map<string, any>(alignOccupancy(readings, occupancy, DEFAULT_OCCUPANCY_TOLERANCE_MS).map((row: any) => [row.id, row]));
+  const candidates = prepareCandidates(readings, schedules, events, occupancy, tariffs, anomalies, org.timezone, options, now, occupancyByReading);
   // With no parent/child meter map, a building meter may include a submeter's loads.
   // Suppress quantified savings when those scopes have coincident intervals.
   for (const candidate of candidates) {
@@ -208,7 +216,7 @@ export async function generateRecommendations(organizationId: string, userId: st
     const dataSources = [...new Set(candidate.readings.map(r => r.dataSource))];
     const evidence = {
       sourceReadingIds: candidate.readings.map(r => r.id),
-      baselineComparisons: candidate.deltas.map(x => ({ readingId: x.reading.id, timestamp: x.reading.timestamp.toISOString(), observedKwh: Number(x.reading.consumptionKwh), comparableBaselineMedianKwh: Number(x.baselineKwh), potentialDifferenceKwh: Number(x.savingKwh), comparisonCount: x.baselineCount, tariffPerKwh: x.rate?.toString() || null })),
+      baselineComparisons: candidate.deltas.map(x => { const aligned = observedOccupancy(x.reading, meter, occupancyByReading); return { readingId: x.reading.id, timestamp: x.reading.timestamp.toISOString(), observedKwh: Number(x.reading.consumptionKwh), comparableBaselineMedianKwh: Number(x.baselineKwh), potentialDifferenceKwh: Number(x.savingKwh), comparisonCount: x.baselineCount, tariffPerKwh: x.rate?.toString() || null, occupancyCount: aligned?.occupancyCount ?? null, occupancyTimestamp: aligned?.occupancyTimestamp ?? null, occupancyAgeMs: aligned?.occupancyAgeMs ?? null, occupancyMatch: aligned?.occupancyMatch ?? 'UNMATCHED' }; }),
       occurrenceDays: [...candidate.days].sort(), occurrenceCount: candidate.readings.length, baselineSampleCount: candidate.baselineCount,
       dataSources, relevantAnomalyIds: anomalies.filter(a => a.meterId === meter.id && candidate.readings.some(r => Math.abs(a.detectedAt.getTime() - r.timestamp.getTime()) <= Math.max(1, r.intervalMinutes || 60) * 30000)).map(a => a.id),
       scoring: { weights: scoredWeights, score: scoring.score, components: { energyPercentile: scoring.energyRank, financialPercentile: scoring.costRank, evidenceQuality: scoring.evidenceScore, recurrence: scoring.recurrenceScore, operationalFeasibility: scoring.feasibilityScore } },

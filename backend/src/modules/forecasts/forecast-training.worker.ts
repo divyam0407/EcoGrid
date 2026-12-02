@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { prisma, config } from '../../config';
 import { operationalFeatures } from './operational-features';
+import { alignOccupancy, DEFAULT_OCCUPANCY_TOLERANCE_MS } from './occupancy-alignment';
 
 let activePoll: Promise<void> | null = null;
 let timer: NodeJS.Timeout | null = null;
@@ -31,13 +32,21 @@ async function trainQueuedModel(modelId: string) {
         sourceTimezone: true, rawUnit: true, preprocessingVer: true, files: { select: { fieldName: true, originalFilename: true, sha256: true, sizeBytes: true } } } }) : [];
     const operations = await operationalFeatures(model.organizationId, model.buildingId, readings.map((r) => r.timestamp), organization?.timezone || 'UTC');
     const operationsByTime = new Map(operations.map((v) => [v.timestamp, v]));
+    const first = readings[0]?.timestamp; const last = readings[readings.length - 1]?.timestamp;
+    const occupancyRows = first && last ? await prisma.occupancyRecord.findMany({ where: { organizationId: model.organizationId, buildingId: model.buildingId,
+      roomId: null, granularity: 'BUILDING_LEVEL', dataSource: 'IBLEND_REAL_WORLD', sourceType: 'WIFI_ASSOCIATION',
+      timestamp: { gte: new Date(first.getTime() - DEFAULT_OCCUPANCY_TOLERANCE_MS), lte: last } },
+      select: { organizationId: true, buildingId: true, roomId: true, granularity: true, sourceType: true, timestamp: true, occupancyCount: true }, orderBy: { timestamp: 'asc' } }) : [];
+    const occupancyAligned = alignOccupancy(readings.map(r => ({ organizationId: model.organizationId, buildingId: model.buildingId, timestamp: r.timestamp })), occupancyRows);
     await prisma.forecastModel.update({ where: { id: model.id }, data: { stage: 'TRAINING_AND_EVALUATION', progressPercent: 15 } });
     const response = await axios.post(`${config.pythonServiceUrl}/api/forecast/models/train`, {
       model_id: model.id, organization_id: model.organizationId, model_type: model.algorithm,
       timezone: organization?.timezone || 'UTC',
-      historical_data: readings.map((r) => ({ timestamp: r.timestamp.toISOString(), consumption_kwh: r.consumptionKwh,
+      historical_data: readings.map((r, index) => ({ timestamp: r.timestamp.toISOString(), consumption_kwh: r.consumptionKwh,
         power_kw: r.powerKw, interval_minutes: r.intervalMinutes, quality_status: r.qualityStatus,
-        ...(operationsByTime.get(r.timestamp.toISOString()) || {}) })),
+        ...(operationsByTime.get(r.timestamp.toISOString()) || {}), occupancy_count: occupancyAligned[index].occupancyCount,
+        occupancy_timestamp: occupancyAligned[index].occupancyTimestamp, occupancy_age_ms: occupancyAligned[index].occupancyAgeMs,
+        occupancy_match: occupancyAligned[index].occupancyMatch })),
     }, { timeout: 20 * 60 * 1000, headers: { 'X-Import-Service-Token': config.importServiceToken } });
     const result = response.data;
     const metrics = result.metrics || {};

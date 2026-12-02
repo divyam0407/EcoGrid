@@ -1,9 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, RefreshCw, UploadCloud } from 'lucide-react';
 import api from '../../services/api';
+import { ResumableEnergyImport } from './ResumableEnergyImport';
+import { OccupancyDatasetImport } from './OccupancyDatasetImport';
+import { OperationalDatasetImports } from './OperationalDatasetImports';
+import { CampusDiscoveryWorkspace } from './CampusDiscoveryWorkspace';
+import { WeatherDatasetImport } from './WeatherDatasetImport';
+import { useAuth } from '../../context/AuthContext';
 
 type DatasetType = 'IBLEND_REAL_WORLD' | 'BDG2_BENCHMARK' | 'ASHRAE_GEPIII';
-type Building = { id: string; name: string; meters: { id: string; meterName: string }[] };
+type Building = { id: string; name: string; externalId?: string; meters: { id: string; meterName: string }[] };
 type Batch = {
   id: string; dataSource: string; datasetName: string; license: string; sourceUrl?: string | null;
   sourceTimezone: string; rawUnit: string; originalFilename: string; fileSha256: string;
@@ -17,6 +23,7 @@ const labels: Record<string, string> = {
   IBLEND_REAL_WORLD: 'I-BLEND real-world',
   BDG2_BENCHMARK: 'Building Data Genome 2 benchmark',
   ASHRAE_GEPIII: 'ASHRAE GEPIII benchmark',
+  WEATHER_OBSERVATIONS: 'Historical weather',
   SYNTHETIC_DEMO: 'ABC University demo',
 };
 
@@ -32,6 +39,7 @@ const mappedBuilding = (mapping: any) => mapping.buildingName || mapping.buildin
 const mappedMeter = (mapping: any) => mapping.meterName || mapping.meterId || (Array.isArray(mapping.buildingMeterMapping) ? `${mapping.buildingMeterMapping.length} mapped meters` : '—');
 
 export const DataImports: React.FC = () => {
+  const { user } = useAuth();
   const [datasetType, setDatasetType] = useState<DatasetType>('IBLEND_REAL_WORLD');
   const [buildings, setBuildings] = useState<Building[]>([]);
   const [buildingId, setBuildingId] = useState('');
@@ -64,7 +72,7 @@ export const DataImports: React.FC = () => {
     } catch {
       setMessage('Could not load buildings or import history. Check your session and API connection.');
     }
-  }, [sourceFilter]);
+  }, [sourceFilter, user?.organization?.id]);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
@@ -81,6 +89,10 @@ export const DataImports: React.FC = () => {
     event.preventDefault();
     if (!readings || !buildingId || !meterId) {
       setMessage('Choose a readings CSV, an EcoGrid building and a meter.');
+      return;
+    }
+    if (datasetType === 'IBLEND_REAL_WORLD' && (user?.organization?.name !== 'IIIT Delhi — I-BLEND Research Dataset' || !buildings.find((building) => building.id === buildingId)?.externalId?.startsWith('IBLEND_'))) {
+      setMessage('I-BLEND real-world data must be imported into the separate IIIT Delhi workspace and an I-BLEND source building. ABC University demo data is not a valid destination.');
       return;
     }
     const body = new FormData();
@@ -122,7 +134,7 @@ export const DataImports: React.FC = () => {
 
   return <div className="space-y-6">
     <header className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
-      <div><h1 className="text-xl font-bold text-white">Dataset imports</h1><p className="text-xs text-slate-400 mt-1">Upload source files, map them to one campus meter and review provenance and validation outcomes.</p></div>
+      <div><h1 className="text-xl font-bold text-white">Dataset imports</h1><p className="text-xs text-slate-400 mt-1">Upload energy, occupancy, weather and campus operations files independently; review their mappings, provenance and validation outcomes.</p></div>
       <button type="button" onClick={() => void load()} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"><RefreshCw className="h-3.5 w-3.5" />Refresh history</button>
     </header>
     <section className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 sm:p-6">
@@ -146,6 +158,11 @@ export const DataImports: React.FC = () => {
         <div className="md:col-span-2 flex flex-col items-start gap-3 sm:flex-row sm:items-center"><button type="submit" disabled={busy || !buildingId || !meterId || !readings} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-emerald-400 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50"><UploadCloud className="h-4 w-4" />{busy ? 'Processing…' : 'Upload and validate'}</button>{message && <span role={message.startsWith('Import failed') || message.startsWith('Could not') ? 'alert' : 'status'} aria-live="polite" className={`text-xs ${message.startsWith('Import failed') || message.startsWith('Could not') ? 'text-rose-300' : 'text-slate-300'}`}>{message}</span>}</div>
       </form>
     </section>
+    <CampusDiscoveryWorkspace />
+    <ResumableEnergyImport buildings={buildings} onComplete={()=>void load()}/>
+    <OccupancyDatasetImport />
+    <OperationalDatasetImports />
+    <WeatherDatasetImport />
     <section className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 sm:p-6">
       <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><div><h2 className="text-base font-semibold text-white">Import history</h2><p className="mt-1 text-xs text-slate-500">Source files, processing results and provenance records.</p></div><label className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Filter source<select aria-label="Filter import history by source" value={sourceFilter} onChange={(event) => setSourceFilter(event.target.value)} className="mt-1 block min-w-48 rounded-lg bg-slate-950 border border-slate-700 p-2 text-xs text-slate-200"><option value="all">All sources</option>{Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div>
       {batches.length === 0 ? <div className="rounded-xl border border-dashed border-slate-700 px-5 py-10 text-center"><UploadCloud className="mx-auto h-7 w-7 text-slate-500"/><p className="mt-3 text-sm font-medium text-slate-200">No imports for this source yet</p><p className="mx-auto mt-1 max-w-md text-xs leading-5 text-slate-500">Choose a dataset and meter above to start. Imported readings and provenance will appear here after validation.</p></div> : <>

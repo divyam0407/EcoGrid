@@ -4,16 +4,16 @@ This folder contains the F1–F4 technical report, editable slide deck, implemen
 
 ## Deliverables
 
-- `EcoGrid_Final_Project_Report.docx` — formal editable report.
-- `output/EcoGrid_Final_Presentation_Final.pptx` — 15-slide editable presentation.
-- `01-project-overview.md` through `07-limitations-and-future-work.md` — technical documentation chapters.
-- `demo-walkthrough.md` — 8–12 minute presenter guide; account password is intentionally not reproduced.
-- `diagrams/*.mmd` — editable Mermaid sources; `diagrams/rendered/*.png` — diagram exports.
-- `assets/` — diagram images used by DOCX.
+- [Editable project report (DOCX)](EcoGrid_Final_Project_Report.docx).
+- [Editable 15-slide presentation (PPTX)](output/EcoGrid_Final_Presentation_Final.pptx).
+- Technical chapters: [overview](01-project-overview.md), [architecture](02-architecture.md), [modules and APIs](03-modules-and-api.md), [database and provenance](04-database-and-provenance.md), [algorithms](05-algorithms-and-methodology.md), [testing and results](06-testing-and-results.md), and [limitations/future work](07-limitations-and-future-work.md).
+- [References](REFERENCES.md) and [8–12 minute demo walkthrough](demo-walkthrough.md).
+- Eight [editable Mermaid sources](diagrams/): `01-overall-architecture.mmd`, `02-component-interaction.mmd`, `03-ingestion-pipeline.mmd`, `04-forecast-anomaly.mmd`, `05-operational-intelligence.mmd`, `06-optimization-digital-twin.mmd`, `07-simulated-telemetry.mmd`, and `08-database-er.mmd`. PNG exports are in [diagrams/rendered](diagrams/rendered/).
+- `assets/` contains diagram images used in the report. No genuine application screenshots were present in the repository; the presentation retains conceptual diagrams rather than simulated UI images.
 
 ## Source of truth and claims
 
-Implementation descriptions were checked against the current Prisma schema, Express routes, Python service, tests and existing demo documentation. ABC University is fictional and its records are synthetic. The local walkthrough requires credentials already documented in the project’s local demo instructions; passwords and `.env` values are deliberately excluded here. Do not interpret solver status `OPTIMAL` as realized savings. Savings are `ESTIMATED_UNVERIFIED`.
+Implementation descriptions were checked against the current Prisma schema, Express routes, Python service, tests and existing demo documentation. ABC University is fictional and its records are synthetic. The local walkthrough references the repository’s [demo-data guide](../demo-data.md); passwords and `.env` values are deliberately excluded here. Do not interpret solver status `OPTIMAL` as realized savings. Savings are `ESTIMATED_UNVERIFIED`.
 
 ## Open the report and presentation
 

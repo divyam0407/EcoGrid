@@ -1,12 +1,11 @@
 flowchart LR
-  U[Campus user] --> UI[React + TypeScript + Vite]
-  UI -->|HTTPS/JSON, /api/v1| API[Express + TypeScript API]
-  API -->|Prisma| DB[(PostgreSQL)]
-  API -->|authenticated internal HTTP| ML[FastAPI intelligence service]
-  ML --> FS[(Model artifacts)]
-  API --> FW[Forecast training worker]
-  FW --> DB
-  FW --> FS
+  UI[React frontend<br/>TypeScript + Vite] -->|API requests| API[Express API<br/>authentication + orchestration]
+  API <-->|Prisma reads and persists| DB[(PostgreSQL)]
+  API -->|analytical request| ML[Python FastAPI intelligence service]
+  ML -->|forecast / evidence / optimization result| API
+  DB -->|queued model available| FW[Forecast training worker]
+  FW -->|claims job + persists lifecycle and provenance| DB
+  FW -->|training request| ML
+  ML -->|saves trained model| ART[(External model artifacts)]
+  ML -. optimization endpoint .-> OPT[SciPy MILP solver<br/>HiGHS backend]
   DEMO[Browser telemetry simulator] -->|authenticated telemetry API| API
-  API --> OBS[Reports and dashboard responses]
-  OBS --> UI

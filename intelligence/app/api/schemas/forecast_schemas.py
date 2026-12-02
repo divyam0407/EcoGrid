@@ -9,6 +9,10 @@ class HistoricalReading(BaseModel):
     is_holiday: Optional[bool] = None
     scheduled_occupancy: Optional[int] = None
     scheduled_classes: Optional[int] = None
+    occupancy_count: Optional[int] = None
+    occupancy_timestamp: Optional[str] = None
+    occupancy_age_ms: Optional[int] = None
+    occupancy_match: Optional[str] = None
 
 class OperationalFeature(BaseModel):
     timestamp: str
