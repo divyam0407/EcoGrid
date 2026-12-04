@@ -592,24 +592,33 @@ export const getEnergyTrends = async (req: Request, res: Response) => {
     const readingFilters = [Prisma.sql`"organizationId" = ${orgId}`];
     if (buildingId) readingFilters.push(Prisma.sql`"buildingId" = ${String(buildingId)}`);
     if (dataSource && dataSource !== 'all') readingFilters.push(Prisma.sql`"dataSource" = ${String(dataSource)}`);
-    const bucket = Prisma.sql`date_trunc(${unit}, "timestamp" AT TIME ZONE ${timezone})`;
+    const bucket = Prisma.sql`date_trunc(${unit}, e."timestamp" AT TIME ZONE ${timezone})`;
     const energyPromise = prisma.$queryRaw<Array<{ timestamp: string; consumptionKwh: number; peakKw: number }>>(Prisma.sql`
-      SELECT to_char(${bucket}, ${format}) AS "timestamp",
-        COALESCE(SUM("consumptionKwh"), 0)::float8 AS "consumptionKwh",
-        COALESCE(MAX(COALESCE("powerKw", ("consumptionKwh" * 60.0) / NULLIF("intervalMinutes", 0))), 0)::float8 AS "peakKw"
-      FROM "EnergyReading" WHERE ${Prisma.join(readingFilters, ' AND ')}
-      GROUP BY ${bucket} ORDER BY ${bucket} ASC
+      WITH energy_buckets AS (
+        SELECT ${bucket} AS bucket,
+          COALESCE(SUM(e."consumptionKwh"), 0)::float8 AS "consumptionKwh",
+          COALESCE(MAX(COALESCE(e."powerKw", (e."consumptionKwh" * 60.0) / NULLIF(e."intervalMinutes", 0))), 0)::float8 AS "peakKw"
+        FROM "EnergyReading" e WHERE ${Prisma.join(readingFilters, ' AND ')}
+        GROUP BY 1
+      )
+      SELECT to_char(bucket, ${format}) AS "timestamp", "consumptionKwh", "peakKw"
+      FROM energy_buckets
+      ORDER BY bucket ASC
     `);
     const includeSolar = !dataSource || dataSource === 'all' || dataSource === 'SYNTHETIC_DEMO';
     const solarFilters = [Prisma.sql`s."organizationId" = ${orgId}`];
     if (buildingId) solarFilters.push(Prisma.sql`i."buildingId" = ${String(buildingId)}`);
     const solarPromise = includeSolar ? prisma.$queryRaw<Array<{ timestamp: string; solarKwh: number }>>(Prisma.sql`
-      SELECT to_char(date_trunc(${unit}, s."timestamp" AT TIME ZONE ${timezone}), ${format}) AS "timestamp",
-        COALESCE(SUM(s."generationKwh"), 0)::float8 AS "solarKwh"
-      FROM "SolarReading" s JOIN "SolarInstallation" i ON i."id" = s."installationId"
-      WHERE ${Prisma.join(solarFilters, ' AND ')}
-      GROUP BY date_trunc(${unit}, s."timestamp" AT TIME ZONE ${timezone})
-      ORDER BY date_trunc(${unit}, s."timestamp" AT TIME ZONE ${timezone}) ASC
+      WITH solar_buckets AS (
+        SELECT date_trunc(${unit}, s."timestamp" AT TIME ZONE ${timezone}) AS bucket,
+          COALESCE(SUM(s."generationKwh"), 0)::float8 AS "solarKwh"
+        FROM "SolarReading" s JOIN "SolarInstallation" i ON i."id" = s."installationId"
+        WHERE ${Prisma.join(solarFilters, ' AND ')}
+        GROUP BY 1
+      )
+      SELECT to_char(bucket, ${format}) AS "timestamp", "solarKwh"
+      FROM solar_buckets
+      ORDER BY bucket ASC
     `) : Promise.resolve([] as Array<{ timestamp: string; solarKwh: number }>);
     const [energy, solar] = await Promise.all([energyPromise, solarPromise]);
     const grouped = new Map<string, { timestamp: string; consumptionKwh: number; peakKw: number; solarKwh: number }>();
