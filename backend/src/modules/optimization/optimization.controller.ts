@@ -3,6 +3,7 @@ import { prisma, config } from '../../config';
 import axios from 'axios';
 import '../../middleware/auth';
 import { tariffPeriodAt, tariffRateAt } from '../recommendations/energy-intelligence.service';
+import { optimizerTariffSupport } from '../energy/tariff-calculation';
 
 const organizationId = (req: Request) => req.user!.organizationId;
 
@@ -37,12 +38,14 @@ export const runOptimization = async (req: Request, res: Response) => {
 
     const [organization, tariffs] = await Promise.all([
       prisma.organization.findFirst({ where: { id: orgId }, select: { timezone: true, currency: true } }),
-      prisma.electricityTariff.findMany({ where: { organizationId: orgId, ...(req.body.tariffId ? { id: String(req.body.tariffId) } : {}), effectiveFrom: { lte: timestamps[timestamps.length - 1] }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: timestamps[0] } }] }, include: { periods: true }, orderBy: { effectiveFrom: 'desc' } }),
+      prisma.electricityTariff.findMany({ where: { organizationId: orgId, status: 'ACTIVE', ...(req.body.tariffId ? { id: String(req.body.tariffId) } : {}), effectiveFrom: { lte: timestamps[timestamps.length - 1] }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: timestamps[0] } }] }, include: { periods: true, components: true }, orderBy: { effectiveFrom: 'desc' } }),
     ]);
     if (!req.body.tariffId && tariffs.length > 1) return res.status(422).json({ error: 'Select a configured tariff when multiple tariffs cover the forecast horizon.' });
     const selectedTariffs = timestamps.map(timestamp => tariffs.find(t => timestamp >= t.effectiveFrom && (!t.effectiveTo || timestamp <= t.effectiveTo)) || null);
     if (selectedTariffs.some(t => t === null) || new Set(selectedTariffs.map(t => t!.id)).size !== 1) return res.status(422).json({ error: 'Exactly one consistent configured tariff must cover every forecast interval.' });
     const tariff = selectedTariffs[0]!;
+    const tariffSupport = optimizerTariffSupport({ status: tariff.status, tariffType: tariff.tariffType, energyUnit: tariff.energyUnit || 'KWH', price: tariff.pricePerKwh, periods: tariff.periods, hasFixedCharges: Number(tariff.fixedCharge || 0) > 0, hasDemandCharges: Number(tariff.demandChargePerKw || 0) > 0 || Number(tariff.demandChargeRate || 0) > 0, hasEstimatedComponents: (tariff.components || []).some((component: any) => component.includeInEstimatedTotal) || Number(tariff.electricityDutyPercent || 0) > 0 || Number(tariff.fuelAdjustmentPerKwh || 0) !== 0 || Number(tariff.surchargePerKwh || 0) !== 0 || Number(tariff.powerFactorAdjustmentPerKwh || 0) !== 0 });
+    if (!tariffSupport.supported) return res.status(422).json({ error: tariffSupport.reason });
     const rates = timestamps.map(timestamp => tariffRateAt({ timestamp }, [tariff], organization?.timezone || 'UTC'));
     if (rates.some(rate => rate === null)) return res.status(422).json({ error: 'The configured tariff does not provide exactly one applicable import rate for every forecast interval.' });
     if (tariff.demandWindowMinutes !== 60 && tariff.demandChargePerKw !== null) return res.status(422).json({ error: 'This optimization currently supports 60-minute demand-charge aggregation only.' });

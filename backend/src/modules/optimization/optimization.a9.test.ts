@@ -22,7 +22,7 @@ before(async () => {
   const other = await prisma.organization.create({ data: { name: 'A9 other tenant', timezone: 'UTC' } }); otherOrgId = other.id;
   buildingId = (await prisma.building.create({ data: { organizationId: orgId, name: 'A9 building' } })).id;
   otherBuildingId = (await prisma.building.create({ data: { organizationId: otherOrgId, name: 'Other building' } })).id;
-  const tariff = await prisma.electricityTariff.create({ data: { organizationId: orgId, tariffName: 'A9 flat', tariffType: 'FLAT', pricePerKwh: 0.12, effectiveFrom: new Date(Date.now() - 86400000) } }); tariffId = tariff.id;
+  const tariff = await prisma.electricityTariff.create({ data: { organizationId: orgId, tariffName: 'A9 flat', tariffType: 'FLAT', pricePerKwh: 0.12, effectiveFrom: new Date(Date.now() - 86400000), effectiveTo: new Date(Date.now() + 365 * 86400000) } }); tariffId = tariff.id;
   const battery = await prisma.battery.create({ data: { organizationId: orgId, buildingId, capacityKwh: 10, maxChargeKw: 3, maxDischargeKw: 3, minSoc: 1, initialSoc: 2, maxSoc: 9 } }); batteryId = battery.id;
   const foreignBattery = await prisma.battery.create({ data: { organizationId: otherOrgId, buildingId: otherBuildingId, capacityKwh: 10, maxChargeKw: 3, maxDischargeKw: 3, minSoc: 1, initialSoc: 2, maxSoc: 9 } }); foreignBatteryId = foreignBattery.id;
   const meter = await prisma.meter.create({ data: { organizationId: orgId, buildingId, meterName: 'Main feeder', meterType: 'MAIN_FEEDER' } }); meterId = meter.id;
@@ -103,7 +103,7 @@ test('battery updates and unitized readings are organization-scoped and validate
 });
 
 test('tariff configuration requires explicit rates and stays within the organization', async () => {
-  const payload = { tariffName: 'A9 TOU', tariffType: 'TIME_OF_USE', pricePerKwh: 0.14,
+  const payload = { tariffName: 'A9 TOU', tariffType: 'TIME_OF_USE', pricePerKwh: 0.14, providerName: 'Fixture Utility', consumerCategory: 'Fixture Institutional', currency: 'USD', billingCycle: 'Monthly', timezone: 'UTC', effectiveFrom: new Date(Date.now() + 366 * 86400000).toISOString(),
     allowGridExport: true, exportPricePerKwh: 0.05, demandChargePerKw: 4, demandWindowMinutes: 60,
     fixedCharge: 12, carbonEmissionKgPerKwh: 0.4,
     periods: [{ periodName: 'DAY', startTime: '00:00', endTime: '24:00', pricePerKwh: 0.14, dayType: 'ALL' }] };

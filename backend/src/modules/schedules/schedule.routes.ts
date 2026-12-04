@@ -2,7 +2,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import crypto from 'crypto';
 import { authenticate, requireOrg, requireRole } from '../../middleware/auth';
-import { createSchedule, downloadRejectedRows, getOperationalAnalysis, getSchedules, importOperationalCsv, listEnergySources, listImportHistory, updateSchedule } from './schedule.controller';
+import { createSchedule, dailyCalendarStorageError, downloadRejectedRows, getOperationalAnalysis, getSchedules, importOperationalCsv, listEnergySources, listImportHistory, updateSchedule } from './schedule.controller';
 import { prisma } from '../../config';
 
 const router = Router();
@@ -47,8 +47,16 @@ router.post('/calendar', requireRole(['ORG_ADMIN','ENERGY_MANAGER']), async (req
   } catch (e: any) { res.status(400).json({ error: e.message || 'Calendar event could not be created.' }); }
 });
 router.get('/calendar', async (req, res) => {
-  const events = await prisma.academicCalendarEvent.findMany({ where: { organizationId: req.user!.organizationId, status: 'ACTIVE', ...(req.query.buildingId ? { buildingId: String(req.query.buildingId) } : {}) }, include: { building: { select: { id: true, name: true } }, room: { select: { id: true, roomNumber: true } }, department: { select: { id: true, name: true } } }, orderBy: { startDatetime: 'asc' }, take: 1000 });
-  res.json({ events });
+  const organizationId = req.user!.organizationId;
+  try {
+    const [events, dailyRecords] = await Promise.all([
+      prisma.academicCalendarEvent.findMany({ where: { organizationId, status: 'ACTIVE', ...(req.query.buildingId ? { buildingId: String(req.query.buildingId) } : {}) }, include: { building: { select: { id: true, name: true } }, room: { select: { id: true, roomNumber: true } }, department: { select: { id: true, name: true } } }, orderBy: { startDatetime: 'asc' }, take: 1000 }),
+      prisma.dailyAcademicCalendarRecord.findMany({ where: { organizationId }, orderBy: { calendarDate: 'asc' }, take: 5000 }),
+    ]);
+    res.json({ events, dailyRecords: dailyRecords.map(row => ({ ...row, calendarDate: row.calendarDate.toISOString().slice(0, 10) })), dailySummary: { count: dailyRecords.length, workingDays: dailyRecords.filter(x => x.workingDay === 1).length, nonWorkingDays: dailyRecords.filter(x => x.workingDay === 0).length, activityH: dailyRecords.filter(x => x.activityCode === 'H').length, activityL: dailyRecords.filter(x => x.activityCode === 'L').length, earliestDate: dailyRecords[0]?.calendarDate.toISOString().slice(0, 10) || null, latestDate: dailyRecords.at(-1)?.calendarDate.toISOString().slice(0, 10) || null } });
+  } catch (error: any) {
+    return res.status(503).json({ error: dailyCalendarStorageError(error), migration: '20261202110000_calendar_tariff_intelligence' });
+  }
 });
 router.patch('/calendar/:id', requireRole(['ORG_ADMIN','ENERGY_MANAGER']), async (req, res) => {
   const orgId = req.user!.organizationId;

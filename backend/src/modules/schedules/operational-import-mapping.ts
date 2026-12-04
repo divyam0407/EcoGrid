@@ -2,6 +2,19 @@ export type OperationalImportKind = 'ACADEMIC_TIMETABLE' | 'ACADEMIC_CALENDAR';
 
 export type OperationalFieldMapping = Record<string, string>;
 
+export function parseDailyCalendarRow(row: Record<string, string>) {
+  const date = row.date || '';
+  const workingDay = row.working_day || '';
+  const activity = row.activity || '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Date must use YYYY-MM-DD.');
+  const [year, month, day] = date.split('-').map(Number);
+  const dateOnly = new Date(Date.UTC(year, month - 1, day));
+  if (dateOnly.toISOString().slice(0, 10) !== date) throw new Error('Date is not a valid calendar date.');
+  if (!['0', '1'].includes(workingDay)) throw new Error('working_day must be 0 or 1.');
+  if (!['H', 'L'].includes(activity)) throw new Error('activity must preserve a supported source code: H or L.');
+  return { calendarDate: dateOnly, workingDay: Number(workingDay), activityCode: activity };
+}
+
 const FIELD_ALIASES: Record<OperationalImportKind, Record<string, string[]>> = {
   ACADEMIC_TIMETABLE: {
     building_id: ['building_id'], building: ['building', 'building_name'], room_id: ['room_id'], room: ['room', 'room_number'], department_id: ['department_id'], department: ['department', 'department_name'],
@@ -14,7 +27,7 @@ const FIELD_ALIASES: Record<OperationalImportKind, Record<string, string[]>> = {
   ACADEMIC_CALENDAR: {
     building_id: ['building_id'], building: ['building', 'building_name'], room_id: ['room_id'], room: ['room', 'room_number'], department_id: ['department_id'], department: ['department', 'department_name'],
     title: ['title', 'event', 'event_name'], event_type: ['event_type', 'activity_type', 'classification'],
-    start_datetime: ['start_datetime', 'start_date', 'date'], end_datetime: ['end_datetime', 'end_date'],
+    start_datetime: ['start_datetime', 'start_date'], end_datetime: ['end_datetime', 'end_date'],
     timezone: ['timezone', 'time_zone'], all_day: ['all_day'], status: ['status'],
     date: ['date'], activity: ['activity'], working_day: ['working_day'],
   },

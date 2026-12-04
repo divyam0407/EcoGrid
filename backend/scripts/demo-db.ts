@@ -26,10 +26,11 @@ const argsByAction: Record<string, string[]> = {
   seed: ['-r', 'ts-node/register', 'prisma/demo-seed.ts'],
   validate: ['-r', 'ts-node/register', 'scripts/validate-demo.ts'],
   dev: ['-r', 'ts-node/register', 'src/server.ts'],
+  'evaluate-occupancy': ['-r', 'ts-node/register', 'scripts/evaluate-occupancy-iblend.ts'],
 };
 
 if (!action || !argsByAction[action]) {
-  console.error('Usage: npm run demo:db -- <migrate|status|schema|generate|seed|validate|dev>');
+  console.error('Usage: npm run demo:db -- <migrate|status|schema|generate|seed|validate|dev|evaluate-occupancy>');
   process.exit(2);
 }
 

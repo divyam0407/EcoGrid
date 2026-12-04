@@ -4,6 +4,7 @@ import '../../middleware/auth';
 import axios from 'axios';
 import { operationalFeatures } from './operational-features';
 import { alignOccupancy, DEFAULT_OCCUPANCY_TOLERANCE_MS } from './occupancy-alignment';
+import { historicalReadingsWhere, nextForecastHour, parseForecastMode, USABLE_FORECAST_QUALITY, validateForecastSeries } from './forecast-mode';
 
 const org = (req: Request) => req.user!.organizationId;
 const modelSummary = (model: any) => {
@@ -15,9 +16,12 @@ const modelSummary = (model: any) => {
 };
 
 export const getForecastOptions = async (req: Request, res: Response) => {
-  const meters = await prisma.meter.findMany({ where: { organizationId: org(req), status: 'ACTIVE' },
-    select: { id: true, meterName: true, dataSource: true, buildingId: true, building: { select: { name: true } } }, orderBy: { meterName: 'asc' } });
-  return res.json({ meters });
+  const organizationId = org(req);
+  const [meters, latestReadings] = await Promise.all([prisma.meter.findMany({ where: { organizationId, status: 'ACTIVE' },
+    select: { id: true, meterName: true, dataSource: true, buildingId: true, building: { select: { name: true } } }, orderBy: { meterName: 'asc' } }),
+    prisma.energyReading.groupBy({ by: ['meterId', 'dataSource'], where: { organizationId, qualityStatus: { in: USABLE_FORECAST_QUALITY }, timestamp: { lte: new Date() } }, _max: { timestamp: true } })]);
+  const latestByMeterSource = new Map(latestReadings.map(row => [`${row.meterId}|${row.dataSource}`, row._max.timestamp]));
+  return res.json({ meters: meters.map(meter => ({ ...meter, latestValidTimestamp: latestByMeterSource.get(`${meter.id}|${meter.dataSource}`)?.toISOString() || null })) });
 };
 
 export const requestForecastTraining = async (req: Request, res: Response) => {
@@ -74,20 +78,24 @@ export const activateForecastModel = async (req: Request, res: Response) => {
 export const runForecast = async (req: Request, res: Response) => {
   try {
     const organizationId = org(req); const { meterId, modelId, horizonHours = 24 } = req.body;
+    const mode = parseForecastMode(req.body?.mode);
+    if (!mode) return res.status(400).json({ error: 'Forecast mode must be LIVE or HISTORICAL_DEMO.' });
     if (!meterId || ![24, 168].includes(Number(horizonHours))) return res.status(400).json({ error: 'Select one meter and a supported 24 or 168 hour horizon.' });
+    if (mode === 'HISTORICAL_DEMO' && Number(horizonHours) !== 24) return res.status(400).json({ error: 'Historical demo mode currently supports a 24-hour horizon.' });
     const model = await prisma.forecastModel.findFirst({ where: { organizationId, meterId: String(meterId), status: 'READY', isActive: true, ...(modelId ? { id: String(modelId) } : {}) } });
     if (!model) return res.status(422).json({ error: 'No active ready model exists for this meter and source. Train and activate a model first.' });
     const meter = await prisma.meter.findFirst({ where: { id: model.meterId, organizationId, buildingId: model.buildingId } });
     if (!meter) return res.status(404).json({ error: 'Meter not found in this organization.' });
     const now = new Date();
-    const nextUtcHour = new Date(Math.ceil(now.getTime() / 3600000) * 3600000);
-    const readings = await prisma.energyReading.findMany({ where: { organizationId, meterId: model.meterId, buildingId: model.buildingId, dataSource: model.dataSource, timestamp: { lte: now } },
+    const latestValid = await prisma.energyReading.findFirst({ where: { organizationId, meterId: model.meterId, buildingId: model.buildingId, dataSource: model.dataSource, qualityStatus: { in: USABLE_FORECAST_QUALITY }, timestamp: { lte: now } }, orderBy: { timestamp: 'desc' }, select: { timestamp: true } });
+    if (!latestValid) return res.status(422).json({ error: 'No quality-approved readings exist for this meter and model source.' });
+    const readings = await prisma.energyReading.findMany({ where: historicalReadingsWhere(organizationId, model.meterId, model.buildingId, model.dataSource, latestValid.timestamp),
       orderBy: { timestamp: 'desc' }, take: 2000, select: { timestamp: true, consumptionKwh: true, powerKw: true, intervalMinutes: true, qualityStatus: true } });
     const organization = await prisma.organization.findUnique({ where: { id: organizationId }, select: { timezone: true } });
     const orderedReadings = readings.reverse();
     const historicalOperationalData = await operationalFeatures(organizationId, model.buildingId, orderedReadings.map((r) => r.timestamp), organization?.timezone || 'UTC');
     const historicalOpsByTime = new Map(historicalOperationalData.map((v) => [v.timestamp, v]));
-    if (!orderedReadings.length) return res.status(422).json({ error: 'No non-future readings are available for forecasting.' });
+    if (!orderedReadings.length) return res.status(422).json({ error: 'No quality-approved non-future readings are available for forecasting.' });
     const first = orderedReadings[0].timestamp; const last = orderedReadings[orderedReadings.length - 1].timestamp;
     const occupancyRows = await prisma.occupancyRecord.findMany({ where: { organizationId, buildingId: model.buildingId, roomId: null,
       granularity: 'BUILDING_LEVEL', dataSource: 'IBLEND_REAL_WORLD', sourceType: 'WIFI_ASSOCIATION',
@@ -95,18 +103,20 @@ export const runForecast = async (req: Request, res: Response) => {
       select: { organizationId: true, buildingId: true, roomId: true, granularity: true, sourceType: true, timestamp: true, occupancyCount: true }, orderBy: { timestamp: 'asc' } });
     const occupancyAligned = alignOccupancy(orderedReadings.map(r => ({ organizationId, buildingId: model.buildingId, timestamp: r.timestamp })), occupancyRows);
     const lastTimestamp = orderedReadings[orderedReadings.length - 1].timestamp;
-    const forecastStart = new Date(Math.max(nextUtcHour.getTime(), Math.ceil((lastTimestamp.getTime() + 1) / 3600000) * 3600000));
+    const forecastStart = nextForecastHour(mode, lastTimestamp, now);
     const futureTimestamps = Array.from({ length: Number(horizonHours) + 25 }, (_, i) => new Date(forecastStart.getTime() - (25 - i) * 3600000));
     const futureOperationalData = await operationalFeatures(organizationId, model.buildingId, futureTimestamps, organization?.timezone || 'UTC');
     const response = await axios.post(`${config.pythonServiceUrl}/api/forecast/models/${model.id}/predict`, {
-      organization_id: organizationId, horizon_hours: Number(horizonHours), forecast_start: forecastStart.toISOString(),
+      organization_id: organizationId, horizon_hours: Number(horizonHours), forecast_start: forecastStart.toISOString(), forecast_mode: mode,
       historical_data: orderedReadings.map((r, index) => ({ timestamp: r.timestamp.toISOString(), consumption_kwh: r.consumptionKwh, power_kw: r.powerKw,
         interval_minutes: r.intervalMinutes, quality_status: r.qualityStatus, ...(historicalOpsByTime.get(r.timestamp.toISOString()) || {}),
         occupancy_count: occupancyAligned[index].occupancyCount, occupancy_timestamp: occupancyAligned[index].occupancyTimestamp,
         occupancy_age_ms: occupancyAligned[index].occupancyAgeMs, occupancy_match: occupancyAligned[index].occupancyMatch })), timezone: organization?.timezone || 'UTC',
       future_operational_data: futureOperationalData,
     }, { timeout: 120000, headers: { 'X-Import-Service-Token': config.importServiceToken } });
-    const predictions = response.data.forecasts || [];
+    let predictions: any[];
+    try { predictions = validateForecastSeries(response.data.forecasts, forecastStart, Number(horizonHours)); }
+    catch (validationError: any) { return res.status(502).json({ error: validationError.message || 'Forecast service returned an invalid forecast series.' }); }
     await prisma.$transaction(predictions.map((f: any, index: number) => prisma.prediction.upsert({
       where: { organizationId_sourcePredictionKey: { organizationId, sourcePredictionKey: `${model.id}:${f.timestamp}` } },
       create: {
@@ -119,7 +129,8 @@ export const runForecast = async (req: Request, res: Response) => {
         confidenceLower: f.confidence_lower, confidenceUpper: f.confidence_upper, horizonHours: Number(horizonHours), leadHours: index + 1, createdAt: new Date() },
     })));
     const matchedOccupancy = occupancyAligned.filter(v => v.occupancyMatch !== 'UNMATCHED').length;
-    return res.json({ ...response.data, forecastStart: forecastStart.toISOString(), metrics: model.metricsJson ? JSON.parse(model.metricsJson) : null, model: modelSummary(model), dataSource: model.dataSource,
+    return res.json({ ...response.data, forecastMode: mode, historicalAnchorTimestamp: mode === 'HISTORICAL_DEMO' ? lastTimestamp.toISOString() : null, forecastStart: forecastStart.toISOString(), horizonHours: Number(horizonHours), metrics: model.metricsJson ? JSON.parse(model.metricsJson) : null, model: modelSummary(model), dataSource: model.dataSource,
+      missingFeatureLimitations: mode === 'HISTORICAL_DEMO' ? ['Predictions are anchored to historical energy only; current weather, future occupancy and unverified future academic calendar/timetable values are not assumed. The selected model must support its own required future inputs.'] : [],
       occupancyAlignment: { toleranceMinutes: 10, matchedCount: matchedOccupancy, unmatchedCount: occupancyAligned.length - matchedOccupancy,
         matchedPercent: occupancyAligned.length ? matchedOccupancy / occupancyAligned.length * 100 : null,
         points: orderedReadings.slice(-168).map((reading, index) => { const aligned = occupancyAligned[orderedReadings.length - Math.min(168, orderedReadings.length) + index]; return {

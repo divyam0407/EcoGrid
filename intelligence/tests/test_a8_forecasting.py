@@ -62,6 +62,21 @@ class A8ForecastingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "more than 24 hours"):
             engine.generate_forecast(pd.DataFrame(), 24, forecast_start=last_history_hour + pd.Timedelta(hours=26))
 
+    def test_historical_simulation_anchors_24_predictions_to_latest_supplied_observation(self):
+        rows = self.readings(45)
+        anchor_index = 24 * 40 - 1
+        anchor = pd.Timestamp(rows[anchor_index]["timestamp"])
+        # A later source observation must not be included in the historical input slice.
+        historical = pd.DataFrame(rows[:anchor_index + 1])
+        engine = DemandForecastingEngine("baseline", "UTC")
+        engine.train_and_evaluate(rows)
+        start = anchor + pd.Timedelta(hours=1)
+        points = engine.generate_forecast(historical, 24, forecast_start=start)
+        self.assertEqual(len(points), 24)
+        self.assertEqual(pd.Timestamp(points[0]["timestamp"]), start)
+        self.assertEqual(pd.Timestamp(points[-1]["timestamp"]), start + pd.Timedelta(hours=23))
+        self.assertLessEqual(pd.Timestamp(historical.timestamp.max()), anchor)
+
     def test_invalid_quality_excluded_and_insufficient_history_rejected(self):
         rows = self.readings(5)
         rows[10]["quality_status"] = "METER_RESET_ROLLOVER"

@@ -2,11 +2,14 @@ import { Request, Response } from 'express';
 import { prisma, config } from '../../config';
 import csvParser from 'csv-parser';
 import { Readable } from 'stream';
-import { tariffRateAt } from '../recommendations/energy-intelligence.service';
+import { calculateCoveredEnergyCost } from './tariff-cost';
+import { calculateCycleCharges, compareActualBill, localDateToUtc, localMonthBounds } from './tariff-calculation';
+import { Prisma } from '@prisma/client';
 
 const DEMO_ORGANIZATION_ID = 'a1000000-0000-4000-8000-000000000001';
 const TELEMETRY_SOURCE = 'SIMULATED_LIVE_TELEMETRY';
 const CAMPUS_TIMEZONE = 'Asia/Kolkata';
+
 
 function telemetryDisabled(res: Response) {
   return res.status(404).json({ error: 'Simulated telemetry is disabled for this environment.' });
@@ -345,6 +348,43 @@ export const getEnergySources = async (req: Request, res: Response) => {
   }
 };
 
+export const getElectricityBills = async (req: Request, res: Response) => {
+  const organizationId = req.user?.organizationId;
+  if (!organizationId) return res.status(400).json({ error: 'Authenticated organization context is required.' });
+  try {
+    const bills = await prisma.electricityBillReconciliation.findMany({ where: { organizationId }, orderBy: [{ billingPeriodEnd: 'desc' }, { createdAt: 'desc' }], take: 50 });
+    return res.json({ bills });
+  } catch (error: any) { return res.status(error?.code === 'P2021' ? 503 : 500).json({ error: error?.code === 'P2021' ? 'Bill reconciliation storage is not available until its reviewed migration is deployed.' : 'Electricity bill reconciliation records could not be loaded.' }); }
+};
+
+export const createElectricityBill = async (req: Request, res: Response) => {
+  const organizationId = req.user?.organizationId;
+  if (!organizationId) return res.status(400).json({ error: 'Authenticated organization context is required.' });
+  try {
+    const startText = String(req.body?.billingPeriodStart || ''); const endText = String(req.body?.billingPeriodEnd || '');
+    const validDate = (value: string) => /^\d{4}-\d\d-\d\d$/.test(value) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+    if (!validDate(startText) || !validDate(endText)) return res.status(400).json({ error: 'Billing period dates must be valid calendar dates in YYYY-MM-DD format.' });
+    const organization = await prisma.organization.findUnique({ where: { id: organizationId }, select: { timezone: true } });
+    const timezone = organization?.timezone || 'UTC';
+    const start = /^\d{4}-\d\d-\d\d$/.test(startText) ? localDateToUtc(startText, timezone) : new Date('invalid');
+    const [endYear, endMonth, endDay] = endText.split('-').map(Number);
+    const nextDayText = Number.isFinite(endYear) && Number.isFinite(endMonth) && Number.isFinite(endDay) ? new Date(Date.UTC(endYear, endMonth - 1, endDay + 1)).toISOString().slice(0, 10) : '';
+    const end = /^\d{4}-\d\d-\d\d$/.test(endText) ? new Date(localDateToUtc(nextDayText, timezone).getTime() - 1) : new Date('invalid');
+    const amount = Number(req.body?.actualBillAmount);
+    const energy = req.body?.actualEnergy === '' || req.body?.actualEnergy == null ? null : Number(req.body.actualEnergy);
+    const currency = String(req.body?.currency || '').toUpperCase();
+    const unit = req.body?.actualEnergyUnit || null;
+    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end <= start) return res.status(400).json({ error: 'Billing period start and end must form a valid increasing date range.' });
+    if (!Number.isFinite(amount) || amount < 0 || !/^[A-Z]{3}$/.test(currency)) return res.status(400).json({ error: 'Actual bill amount must be non-negative and currency must be a three-letter code.' });
+    if (energy !== null && (!Number.isFinite(energy) || energy < 0 || !['KWH','KVAH','MWH'].includes(unit))) return res.status(400).json({ error: 'Actual billed energy must be non-negative and include KWH, KVAH or MWH units.' });
+    if (energy === null && unit !== null) return res.status(400).json({ error: 'An actual energy unit requires an actual energy value.' });
+    const actualCharges = req.body?.actualCharges;
+    if (actualCharges != null && (typeof actualCharges !== 'object' || Array.isArray(actualCharges))) return res.status(400).json({ error: 'Actual charge breakdown must be an object.' });
+    const bill = await prisma.electricityBillReconciliation.create({ data: { organizationId, billingPeriodStart: start, billingPeriodEnd: end, currency, actualBillAmount: amount, actualEnergy: energy, actualEnergyUnit: unit, actualChargesJson: actualCharges, sourceReference: req.body?.sourceReference ? String(req.body.sourceReference).slice(0, 500) : null, notes: req.body?.notes ? String(req.body.notes).slice(0, 2000) : null } });
+    return res.status(201).json({ bill });
+  } catch (error: any) { return res.status(error?.code === 'P2021' ? 503 : 500).json({ error: error?.code === 'P2021' ? 'Bill reconciliation storage is not available until its reviewed migration is deployed.' : 'Electricity bill reconciliation could not be saved.' }); }
+};
+
 export const getEnergySummary = async (req: Request, res: Response) => {
   try {
     const orgId = req.user?.organizationId!;
@@ -361,42 +401,151 @@ export const getEnergySummary = async (req: Request, res: Response) => {
     if (buildingId) where.buildingId = String(buildingId);
     if (dataSource && dataSource !== 'all') where.dataSource = String(dataSource);
 
-    const readings = await prisma.energyReading.findMany({
-      where,
-      orderBy: { timestamp: 'asc' },
-    });
-
-    const solarReadings = dataSource && dataSource !== 'all' && dataSource !== 'SYNTHETIC_DEMO'
-      ? []
-      : await prisma.solarReading.findMany({
-        where: {
-          organizationId: orgId,
-          ...(sinceDate ? { timestamp: { gte: sinceDate } } : {}),
-          ...(buildingId ? { installation: { buildingId: String(buildingId) } } : {}),
-        },
-      });
-
-    const firstTimestamp = readings[0]?.timestamp;
-    const lastTimestamp = readings[readings.length - 1]?.timestamp;
-    const [tariffs, organization] = await Promise.all([
-      prisma.electricityTariff.findMany({ where: { organizationId: orgId, ...(lastTimestamp ? { effectiveFrom: { lte: lastTimestamp }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: firstTimestamp } }] } : {}) }, include: { periods: true }, orderBy: { effectiveFrom: 'desc' } }),
+    // Aggregate core totals in PostgreSQL and stream the per-interval tariff
+    // calculation in bounded pages. This keeps all-time dashboard queries from
+    // materializing every reading and a second per-reading cost result at once.
+    const sqlFilters = [Prisma.sql`"organizationId" = ${orgId}`];
+    if (sinceDate) sqlFilters.push(Prisma.sql`"timestamp" >= ${sinceDate}`);
+    if (buildingId) sqlFilters.push(Prisma.sql`"buildingId" = ${String(buildingId)}`);
+    if (dataSource && dataSource !== 'all') sqlFilters.push(Prisma.sql`"dataSource" = ${String(dataSource)}`);
+    const [statsRows, organization, meterMetadata, buildingMetadata, actualBills] = await Promise.all([
+      prisma.$queryRaw<Array<{ rowCount: number; totalKwh: number; peakKw: number; firstTimestamp: Date | null; lastTimestamp: Date | null }>>(Prisma.sql`
+        SELECT COUNT(*)::int AS "rowCount", COALESCE(SUM("consumptionKwh"), 0)::float8 AS "totalKwh",
+          COALESCE(MAX(COALESCE("powerKw", "consumptionKwh" * 60.0 / NULLIF("intervalMinutes", 0))), 0)::float8 AS "peakKw",
+          MIN("timestamp") AS "firstTimestamp", MAX("timestamp") AS "lastTimestamp"
+        FROM "EnergyReading" WHERE ${Prisma.join(sqlFilters, ' AND ')}
+      `),
       prisma.organization.findUnique({ where: { id: orgId }, select: { currency: true, timezone: true } }),
+      prisma.meter.findMany({ where: { organizationId: orgId }, select: { id: true, meterName: true, meterType: true } }),
+      prisma.building.findMany({ where: { organizationId: orgId }, select: { id: true, name: true } }),
+      buildingId || (dataSource && dataSource !== 'all') ? Promise.resolve([]) : prisma.electricityBillReconciliation.findMany({ where: { organizationId: orgId, ...(sinceDate ? { billingPeriodEnd: { gte: sinceDate } } : {}), billingPeriodStart: { lte: new Date() } }, orderBy: { billingPeriodEnd: 'desc' }, take: 100 }).catch((error: any) => { if (error?.code === 'P2021') return []; throw error; }),
     ]);
+    const stats = statsRows[0] || { rowCount: 0, totalKwh: 0, peakKw: 0, firstTimestamp: null, lastTimestamp: null };
+    const metersById = new Map(meterMetadata.map(m => [m.id, m]));
+    const buildingsById = new Map(buildingMetadata.map(b => [b.id, b]));
 
-    let totalKwh = 0;
-    let peakDemandKw = 0;
-    let totalExpenditure = 0;
+    const tariffs = await prisma.electricityTariff.findMany({ where: { organizationId: orgId, status: 'ACTIVE', ...(stats.lastTimestamp ? { effectiveFrom: { lte: stats.lastTimestamp }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: stats.firstTimestamp! } }] } : {}) }, include: { periods: true, components: true }, orderBy: { effectiveFrom: 'desc' } });
+    const includeSolar = !dataSource || dataSource === 'all' || dataSource === 'SYNTHETIC_DEMO';
+    const solarRows = includeSolar ? await prisma.$queryRaw<Array<{ totalSolarKwh: number }>>(Prisma.sql`
+      SELECT COALESCE(SUM(s."generationKwh"), 0)::float8 AS "totalSolarKwh"
+      FROM "SolarReading" s JOIN "SolarInstallation" i ON i."id" = s."installationId"
+      WHERE s."organizationId" = ${orgId}
+        ${sinceDate ? Prisma.sql`AND s."timestamp" >= ${sinceDate}` : Prisma.empty}
+        ${buildingId ? Prisma.sql`AND i."buildingId" = ${String(buildingId)}` : Prisma.empty}
+    `) : [{ totalSolarKwh: 0 }];
+    const totalSolarKwh = Number(solarRows[0]?.totalSolarKwh || 0);
 
-    let expenditureAvailable = readings.length > 0;
-    readings.forEach((r) => {
-      totalKwh += r.consumptionKwh;
-      const kw = r.powerKw ?? (r.consumptionKwh * 60) / r.intervalMinutes;
-      if (kw > peakDemandKw) peakDemandKw = kw;
-      const rate = organization ? tariffRateAt(r, tariffs, organization.timezone) : null;
-      if (rate) totalExpenditure += r.consumptionKwh * Number(rate.toString()); else expenditureAvailable = false;
+    const meterCosts = new Map<string, any>(); const dailyCosts = new Map<string, any>(); const monthlyCosts = new Map<string, any>(); const billingBuckets = new Map<string, any>(); const lastByMeter = new Map<string, { timestamp: Date; month: string }>(); const hourlyCosts = new Map<number, number>(); const costCurrencies = new Set<string>();
+    const costFormatters = new Map<string, Intl.DateTimeFormat>();
+    let totalExpenditure = 0; let estimatedNonEnergyTotal = 0; let coveredReadings = 0; let unavailableReadings = 0;
+    const allocation = 'Energy cost is an estimate from the interval timestamp. For I-BLEND bucket-start intervals, any configured time-of-use boundary or timezone offset transition inside the interval is left unpriced; other sources use the stored timestamp as their representative rate instant.';
+    let cursor: { timestamp: Date; id: string } | null = null;
+    const pageSize = 5000;
+    while (true) {
+      const pageWhere = cursor ? { ...where, OR: [{ timestamp: { gt: cursor.timestamp } }, { timestamp: cursor.timestamp, id: { gt: cursor.id } }] } : where;
+      const readings = await prisma.energyReading.findMany({
+        where: pageWhere, orderBy: [{ timestamp: 'asc' }, { id: 'asc' }], take: pageSize,
+        select: { id: true, timestamp: true, consumptionKwh: true, powerKw: true, intervalMinutes: true, dataSource: true, meterId: true, buildingId: true },
+      });
+      if (!readings.length) break;
+      const pageCost = organization ? calculateCoveredEnergyCost(readings, tariffs, organization.timezone, { collectItems: false, onItem: (reading, item) => {
+      const meterKey = reading.meterId; const meterInfo = metersById.get(meterKey); const buildingInfo = buildingsById.get(reading.buildingId); const meter = meterCosts.get(meterKey) || { meterId: meterKey, meterName: meterInfo?.meterName || meterKey, meterType: meterInfo?.meterType || '', buildingId: reading.buildingId, buildingName: buildingInfo?.name || reading.buildingId, cost: 0, energyKwh: 0, currency: null, coveredReadings: 0, unavailableReadings: 0 };
+      meter.energyKwh += Number(reading.consumptionKwh || 0);
+      const tz = item?.tariffTimezone || organization?.timezone || 'UTC'; let formatter = costFormatters.get(tz); if (!formatter) { formatter = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }); costFormatters.set(tz, formatter); }
+      const parts = Object.fromEntries(formatter.formatToParts(reading.timestamp).map(p => [p.type, p.value])); const date = `${parts.year}-${parts.month}-${parts.day}`; const month = date.slice(0, 7); const hour = Number(parts.hour);
+      const dailyKey = `${meterKey}|${date}`; const monthlyKey = `${meterKey}|${month}`;
+      const bucket = billingBuckets.get(monthlyKey) || { meterId: meterKey, meterName: meter.meterName, meterType: meter.meterType, buildingId: meter.buildingId, buildingName: meter.buildingName, month, energyKwh: 0, count: 0, first: null as Date | null, last: null as Date | null, minInterval: Infinity, maxGapMs: 0, gapCheck: true };
+      const intervalMs = Number(reading.intervalMinutes || 0) * 60000; const prior = lastByMeter.get(meterKey);
+      if (prior?.month === month) { const gap = reading.timestamp.getTime() - prior.timestamp.getTime(); if (gap <= 0) bucket.gapCheck = false; bucket.maxGapMs = Math.max(bucket.maxGapMs, gap); }
+      bucket.energyKwh += Number(reading.consumptionKwh || 0); bucket.count++; bucket.minInterval = Math.min(bucket.minInterval, intervalMs || Infinity); bucket.first = bucket.first || reading.timestamp; bucket.last = reading.timestamp;
+      billingBuckets.set(monthlyKey, bucket); lastByMeter.set(meterKey, { timestamp: reading.timestamp, month });
+      const daily = dailyCosts.get(dailyKey) || { meterId: meterKey, meterName: meter.meterName, buildingId: meter.buildingId, buildingName: meter.buildingName, currency: null, date, cost: 0, readingCount: 0, unavailableReadings: 0 };
+      const monthly = monthlyCosts.get(monthlyKey) || { meterId: meterKey, meterName: meter.meterName, buildingId: meter.buildingId, buildingName: meter.buildingName, currency: null, month, cost: 0, readingCount: 0, unavailableReadings: 0 };
+      if (item?.cost === null || item?.cost === undefined) { meter.unavailableReadings++; daily.unavailableReadings++; monthly.unavailableReadings++; }
+      else {
+        meter.cost += item.cost; meter.coveredReadings++; meter.currency = item.currency || organization?.currency || null; if (meter.currency) costCurrencies.add(meter.currency);
+        daily.cost += item.cost; daily.readingCount++; daily.currency = meter.currency;
+        monthly.cost += item.cost; monthly.readingCount++; monthly.currency = meter.currency;
+        hourlyCosts.set(hour, (hourlyCosts.get(hour) || 0) + item.cost);
+      }
+      dailyCosts.set(dailyKey, daily); monthlyCosts.set(monthlyKey, monthly);
+      meterCosts.set(meterKey, meter);
+      } }) : { total: 0, coveredReadings: 0, unavailableReadings: readings.length, complete: false, items: [], allocation };
+      totalExpenditure += pageCost.total; coveredReadings += pageCost.coveredReadings; unavailableReadings += pageCost.unavailableReadings;
+      const last = readings[readings.length - 1]; cursor = { timestamp: last.timestamp, id: last.id };
+      if (readings.length < pageSize) break;
+    }
+    const cycleBreakdown: any[] = [];
+    const connectionScopeUnambiguous = meterCosts.size === 1;
+    for (const [key, bucket] of billingBuckets) {
+      const bounds = localMonthBounds(bucket.month, organization?.timezone || 'UTC');
+      const matchingTariffs = tariffs.filter(t => t.effectiveFrom && t.effectiveFrom <= (bucket.last || bounds.to) && (!t.effectiveTo || t.effectiveTo >= (bucket.first || bounds.from)));
+      const tariff = matchingTariffs.length === 1 ? matchingTariffs[0] : null;
+      const monthly = monthlyCosts.get(key);
+      const firstInterval = Number(bucket.minInterval || 0);
+      const coverageAtStart = Boolean(bucket.first && bucket.first.getTime() <= bounds.from.getTime() + firstInterval);
+      const coverageAtEnd = Boolean(bucket.last && bucket.last.getTime() + firstInterval >= bounds.to.getTime());
+      const rangeIncludesStart = !sinceDate || sinceDate <= bounds.from;
+      const maxGapOk = bucket.gapCheck && (!bucket.maxGapMs || bucket.maxGapMs <= firstInterval * 1.5);
+      const fullObservedCoverage = coverageAtStart && coverageAtEnd && rangeIncludesStart && maxGapOk;
+      const intervalEnergy = monthly && monthly.unavailableReadings === 0 ? Number(monthly.cost) : null;
+      const matchingCycleBills = actualBills.filter(b => b.billingPeriodStart.getTime() === bounds.from.getTime() && b.billingPeriodEnd.getTime() === bounds.to.getTime());
+      const billEvidence = connectionScopeUnambiguous && matchingCycleBills.length === 1 ? matchingCycleBills[0] : null;
+      const billChargeDetails = billEvidence?.actualChargesJson && typeof billEvidence.actualChargesJson === 'object' && !Array.isArray(billEvidence.actualChargesJson) ? billEvidence.actualChargesJson as Record<string, unknown> : {};
+      const actualBillingDemandKw = typeof billChargeDetails.billingDemandKw === 'number' && Number.isFinite(billChargeDetails.billingDemandKw) ? billChargeDetails.billingDemandKw : undefined;
+      const actualBillingDemandKva = typeof billChargeDetails.billingDemandKva === 'number' && Number.isFinite(billChargeDetails.billingDemandKva) ? billChargeDetails.billingDemandKva : undefined;
+      const cycle = calculateCycleCharges({ periodStart: bounds.from, periodEnd: bounds.to, observedStart: bucket.first, observedEnd: bucket.last ? new Date(bucket.last.getTime() + firstInterval) : null,
+        energyKwh: bucket.energyKwh, estimatedEnergyCharge: intervalEnergy, energyChargeReason: monthly?.unavailableReadings ? `${monthly.unavailableReadings} intervals could not be priced.` : 'No compatible interval tariff rate was found.',
+        fullPeriodRequested: fullObservedCoverage, connectionScopeUnambiguous, actualBillingDemandKw, actualBillingDemandKva }, tariff as any);
+      const isSlab = tariff?.tariffType === 'TIERED';
+      const energyCharge = isSlab ? cycle.slabCharge : intervalEnergy;
+      const nonEnergy = (cycle.fixedCharge || 0) + (cycle.demandCharge || 0) + cycle.components.filter(c => c.included).reduce((sum, c) => sum + (c.amount || 0), 0);
+      const cycleTotal = (energyCharge || 0) + nonEnergy;
+      if (isSlab && cycle.slabCharge !== null && monthly) {
+        totalExpenditure += cycle.slabCharge;
+        unavailableReadings = Math.max(0, unavailableReadings - bucket.count); coveredReadings += bucket.count;
+        monthly.unavailableReadings = Math.max(0, monthly.unavailableReadings - bucket.count); monthly.readingCount = bucket.count; monthly.cost = cycle.slabCharge; monthly.currency = tariff?.currency || organization?.currency || null;
+        const meter = meterCosts.get(bucket.meterId); if (meter) { meter.unavailableReadings = Math.max(0, meter.unavailableReadings - bucket.count); meter.coveredReadings += bucket.count; meter.cost += cycle.slabCharge; meter.currency = monthly.currency; }
+        if (monthly.currency) costCurrencies.add(monthly.currency);
+      }
+      if (nonEnergy > 0) {
+        totalExpenditure += nonEnergy; estimatedNonEnergyTotal += nonEnergy;
+        if (monthly) { monthly.cost = Number(monthly.cost || 0) + nonEnergy; monthly.currency = tariff?.currency || organization?.currency || null; }
+        const meter = meterCosts.get(bucket.meterId); if (meter) { meter.cost += nonEnergy; meter.currency = tariff?.currency || organization?.currency || null; }
+        if (tariff?.currency || organization?.currency) costCurrencies.add(tariff?.currency || organization?.currency);
+      }
+      cycleBreakdown.push({ meterId: bucket.meterId, meterName: bucket.meterName, buildingId: bucket.buildingId, month: bucket.month, periodStart: bounds.from, periodEnd: bounds.to,
+        tariffId: cycle.tariffId, tariffName: cycle.tariffName, currency: cycle.currency || organization?.currency || null, observedEnergyKwh: Number(bucket.energyKwh.toFixed(4)), energyCharge,
+        slabCharge: cycle.slabCharge, fixedCharge: cycle.fixedCharge, demandCharge: cycle.demandCharge, additionalComponents: cycle.components, estimatedTotal: cycleTotal,
+        status: cycle.status, partialPeriod: cycle.partialPeriod || !fullObservedCoverage, demandInputSource: (actualBillingDemandKw !== undefined || actualBillingDemandKva !== undefined) ? { type: 'ACTUAL_BILL_CHARGE_BREAKDOWN', billId: billEvidence?.id } : null, warnings: cycle.unpriced });
+    }
+    const expenditureAvailable = stats.rowCount > 0 && unavailableReadings === 0;
+    const unpricedComponents = tariffs.flatMap(t => (t.components || []).filter((c: any) => c.includeInEstimatedTotal && (!stats.firstTimestamp || !c.effectiveTo || c.effectiveTo >= stats.firstTimestamp) && (!stats.lastTimestamp || !c.effectiveFrom || c.effectiveFrom <= stats.lastTimestamp)).map((c: any) => ({ tariffId: t.id, componentId: c.id, name: c.name, status: 'UNPRICED', reason: 'The component could not be included for every applicable billing cycle; inspect the per-cycle breakdown for missing inputs.' })));
+    const energyChargeEstimate = Math.max(0, totalExpenditure - estimatedNonEnergyTotal);
+    const cycleWarnings = cycleBreakdown.flatMap(c => c.warnings.map((w: any) => ({ meterId: c.meterId, month: c.month, ...w })));
+    const actualBillComparisons = actualBills.map(bill => {
+      const estimates = cycleBreakdown.filter(c => new Date(c.periodStart).getTime() === bill.billingPeriodStart.getTime() && new Date(c.periodEnd).getTime() === bill.billingPeriodEnd.getTime());
+      const estimate = estimates.length === 1 ? estimates[0] : null;
+      const comparison = compareActualBill({ actualBillAmount: Number(bill.actualBillAmount), currency: bill.currency }, estimate ? { amount: estimate.estimatedTotal, currency: estimate.currency, status: estimate.status } : null);
+      return { id: bill.id, billingPeriodStart: bill.billingPeriodStart, billingPeriodEnd: bill.billingPeriodEnd, currency: bill.currency, actualBillAmount: Number(bill.actualBillAmount), actualEnergy: bill.actualEnergy == null ? null : Number(bill.actualEnergy), actualEnergyUnit: bill.actualEnergyUnit, actualCharges: bill.actualChargesJson, sourceReference: bill.sourceReference, estimatedAmount: comparison.status === 'COMPARED' ? estimate?.estimatedTotal : null, ...comparison };
     });
-
-    const totalSolarKwh = solarReadings.reduce((sum, s) => sum + s.generationKwh, 0);
+    const cycleExcluded = cycleBreakdown.flatMap(c => c.additionalComponents.filter((x: any) => x.status === 'EXCLUDED').map((x: any) => ({ meterId:c.meterId, month:c.month, name:x.name, reason:x.reason, status:'EXCLUDED' })));
+    const costCalculation = { total: totalExpenditure, estimatedEnergyCharges: energyChargeEstimate, estimatedBillAmount: totalExpenditure, coveredReadings, unavailableReadings, complete: expenditureAvailable, energyCoverageComplete: expenditureAvailable, billEstimateComplete: expenditureAvailable && cycleWarnings.length === 0 && cycleExcluded.length === 0 && cycleBreakdown.every(c => c.status === 'FULL_ESTIMATE') && unpricedComponents.length === 0, status: !tariffs.length ? 'TARIFF_NOT_CONFIGURED' : expenditureAvailable && cycleBreakdown.every(c => c.status === 'FULL_ESTIMATE') ? 'ESTIMATED_COMPLETE_COVERAGE' : 'PARTIAL_ESTIMATE', cycleBreakdown, unpricedComponents: [...unpricedComponents, ...cycleWarnings], excludedComponents: cycleExcluded, actualBillComparison: actualBillComparisons[0] || { status: 'NOT_PROVIDED' }, actualBillComparisons, items: [], allocation: organization ? `${allocation} Billing-cycle slabs, fixed/demand charges and configured components are included only when their cycle, unit and meter connection scope are supported. Partial cycles are labeled; unresolved charges remain unpriced.` : 'Organization tariff context is unavailable.' };
+    const totalKwh = Number(stats.totalKwh);
+    const peakDemandKw = Number(stats.peakKw);
+    const hasMainAndUps = [...meterCosts.values()].some(main => /MAIN/i.test(`${main.meterType} ${main.meterName}`) && !/UPS/i.test(`${main.meterType} ${main.meterName}`) && [...meterCosts.values()].some(ups => ups.buildingId === main.buildingId && /UPS/i.test(`${ups.meterType} ${ups.meterName}`)));
+    const currencyMismatch = costCurrencies.size > 1;
+    const costCurrency = costCurrencies.size === 1 ? [...costCurrencies][0] : null;
+    const buildingCosts = new Map<string, any>();
+    for (const meter of meterCosts.values()) {
+      const building = buildingCosts.get(meter.buildingId) || { buildingId: meter.buildingId, buildingName: meter.buildingName, meters: [], cost: null, currency: null, note: '' };
+      building.meters.push({ meterId: meter.meterId, meterName: meter.meterName, meterType: meter.meterType, cost: meter.unavailableReadings ? null : Number(meter.cost.toFixed(2)), currency: meter.currency });
+      buildingCosts.set(meter.buildingId, building);
+    }
+    for (const building of buildingCosts.values()) {
+      if (building.meters.length === 1 && building.meters[0].cost !== null) { building.cost = building.meters[0].cost; building.currency = building.meters[0].currency; building.note = 'Single meter in the selected scope.'; }
+      else building.note = 'Building total withheld because multiple meter readings may overlap; inspect the separate meter estimates.';
+    }
 
     // Active anomalies count
     const activeAnomalies = await prisma.anomaly.count({
@@ -404,20 +553,27 @@ export const getEnergySummary = async (req: Request, res: Response) => {
     });
 
     // Inefficiencies count
-    const recommendations = await prisma.recommendation.findMany({
+    const recommendations = await prisma.recommendation.aggregate({
       where: { organizationId: orgId, status: { in: ['NEW', 'UNDER_REVIEW', 'APPROVED', 'IN_PROGRESS'] }, generationSource: 'A7_ENGINE', financialEstimateAvailable: true },
+      _sum: { estimatedCostSaving: true },
+      _count: true,
     });
-    const potentialSavings = recommendations.reduce((sum, r) => sum + Number(r.estimatedCostSaving || 0), 0);
+    const potentialSavings = Number(recommendations._sum.estimatedCostSaving || 0);
 
+    res.locals.analyticsRows = stats.rowCount;
     return res.json({
       periodDays: dayCount,
       totalConsumptionKwh: Math.round(totalKwh),
       peakDemandKw: Math.round(peakDemandKw * 10) / 10,
-      totalExpenditure: expenditureAvailable ? Math.round(totalExpenditure) : null,
+      totalExpenditure: expenditureAvailable && !hasMainAndUps && !currencyMismatch ? Number(totalExpenditure.toFixed(2)) : null,
+      averageCostPerKwh: expenditureAvailable && !hasMainAndUps && !currencyMismatch && totalKwh > 0 ? Number((energyChargeEstimate / totalKwh).toFixed(4)) : null,
+      costCurrency,
+      costCalculation: { ...costCalculation, billEstimateComplete: costCalculation.billEstimateComplete && !hasMainAndUps && !currencyMismatch, status: !tariffs.length ? 'TARIFF_NOT_CONFIGURED' : hasMainAndUps ? 'FEEDER_TOPOLOGY_UNVERIFIED' : currencyMismatch ? 'MIXED_CURRENCY' : costCalculation.billEstimateComplete ? costCalculation.status : 'PARTIAL_ESTIMATE', includedComponents: ['compatible energy charges', 'supported billing-cycle slab charges', 'supported fixed and demand charges', 'configured additional components marked for estimate'], excludedComponents: ['unsupported components described in unpricedComponents', 'actual bill variance where billing periods do not match', ...(hasMainAndUps ? ['combined campus/building totals because MAIN and UPS overlap has not been verified'] : []), ...(currencyMismatch ? ['combined totals because active tariff currencies differ'] : [])] },
+      costAnalysis: { byBuilding: [...buildingCosts.values()], byMeter: [...meterCosts.values()].map(x => ({ ...x, averageCostPerKwh: x.unavailableReadings || x.energyKwh <= 0 ? null : Number((x.cost / x.energyKwh).toFixed(4)), cost: x.unavailableReadings ? null : Number(x.cost.toFixed(2)) })), daily: [...dailyCosts.values()].map(x => ({ ...x, cost: x.unavailableReadings ? null : Number(x.cost.toFixed(2)) })), monthly: [...monthlyCosts.values()].map(x => ({ ...x, cost: x.unavailableReadings ? null : Number(x.cost.toFixed(2)) })), timeOfDay: costCalculation.unavailableReadings || hasMainAndUps || currencyMismatch ? [] : [...hourlyCosts.entries()].sort((a,b) => a[0]-b[0]).map(([hour, cost]) => ({ hour, cost: Number(cost.toFixed(2)) })), peakHourExpenditure: costCalculation.unavailableReadings || hasMainAndUps || currencyMismatch ? [] : [...hourlyCosts.entries()].sort((a,b) => b[1]-a[1]).slice(0, 1).map(([hour, cost]) => ({ hour, cost: Number(cost.toFixed(2)) })), aggregation: hasMainAndUps ? 'Per-meter breakdown only; no combined campus total because MAIN and UPS overlap is unverified.' : currencyMismatch ? 'Per-meter breakdown only; active tariff currencies differ.' : 'Energy charges only; meter totals retain their distinct metering scopes.' },
       solarGenerationKwh: Math.round(totalSolarKwh),
       gridConsumptionKwh: Math.round(Math.max(0, totalKwh - totalSolarKwh)),
       activeAnomaliesCount: activeAnomalies,
-      potentialSavingsCost: tariffs.length > 0 && recommendations.length > 0 ? Math.round(potentialSavings) : null,
+      potentialSavingsCost: tariffs.length > 0 && recommendations._count > 0 ? Math.round(potentialSavings) : null,
       currency: organization?.currency || null,
     });
   } catch (error: any) {
@@ -429,65 +585,38 @@ export const getEnergyTrends = async (req: Request, res: Response) => {
   try {
     const orgId = req.user?.organizationId!;
     const { buildingId, interval, dataSource } = req.query; // 'hourly', 'daily', 'monthly'
-
-    const where: any = { organizationId: orgId };
-    if (buildingId) where.buildingId = String(buildingId);
-    if (dataSource && dataSource !== 'all') where.dataSource = String(dataSource);
-
-    const [readings, solar, organization] = await Promise.all([
-      prisma.energyReading.findMany({ where, orderBy: { timestamp: 'asc' } }),
-      dataSource && dataSource !== 'SYNTHETIC_DEMO'
-        ? Promise.resolve([])
-        : prisma.solarReading.findMany({ where: { organizationId: orgId, ...(buildingId ? { installation: { buildingId: String(buildingId) } } : {}) }, orderBy: { timestamp: 'asc' } }),
-      prisma.organization.findUnique({ where: { id: orgId }, select: { timezone: true } }),
-    ]);
+    const [organization] = await Promise.all([prisma.organization.findUnique({ where: { id: orgId }, select: { timezone: true } })]);
     const timezone = organization?.timezone || 'UTC';
-    const bucketFor = (timestamp: Date) => {
-      const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }).formatToParts(timestamp);
-      const value = (type: string) => parts.find((part) => part.type === type)?.value || '';
-      const date = `${value('year')}-${value('month')}-${value('day')}`;
-      if (interval === 'hourly') return `${date}T${value('hour')}:00:00`;
-      if (interval === 'monthly') return date.slice(0, 7);
-      return date;
-    };
-
-    // Grouping by interval (default daily or hourly)
-    const grouped = new Map<string, { timestamp: string; consumptionKwh: number; peakKw: number; solarKwh: number; count: number }>();
-
-    readings.forEach((r) => {
-      const key = bucketFor(r.timestamp);
-
-      const existing = grouped.get(key) || {
-        timestamp: key,
-        consumptionKwh: 0,
-        peakKw: 0,
-        solarKwh: 0,
-        count: 0,
-      };
-
-      existing.consumptionKwh += r.consumptionKwh;
-      const kw = r.powerKw ?? (r.consumptionKwh * 60) / r.intervalMinutes;
-      if (kw > existing.peakKw) existing.peakKw = kw;
-      existing.count += 1;
-
-      grouped.set(key, existing);
-    });
-
-    solar.forEach((reading) => {
-      const key = bucketFor(reading.timestamp);
-      const existing = grouped.get(key) || { timestamp: key, consumptionKwh: 0, peakKw: 0, solarKwh: 0, count: 0 };
-      existing.solarKwh += reading.generationKwh;
-      grouped.set(key, existing);
-    });
-
-    const data = Array.from(grouped.values()).map((item) => ({
-      timestamp: item.timestamp,
-      consumptionKwh: Math.round(item.consumptionKwh),
-      peakKw: Math.round(item.peakKw * 10) / 10,
-      solarKwh: Math.round(item.solarKwh),
-      gridKwh: Math.round(Math.max(0, item.consumptionKwh - item.solarKwh)),
-    }));
-
+    const unit = interval === 'hourly' ? 'hour' : interval === 'monthly' ? 'month' : 'day';
+    const format = interval === 'hourly' ? 'YYYY-MM-DD"T"HH24:MI:SS' : interval === 'monthly' ? 'YYYY-MM' : 'YYYY-MM-DD';
+    const readingFilters = [Prisma.sql`"organizationId" = ${orgId}`];
+    if (buildingId) readingFilters.push(Prisma.sql`"buildingId" = ${String(buildingId)}`);
+    if (dataSource && dataSource !== 'all') readingFilters.push(Prisma.sql`"dataSource" = ${String(dataSource)}`);
+    const bucket = Prisma.sql`date_trunc(${unit}, "timestamp" AT TIME ZONE ${timezone})`;
+    const energyPromise = prisma.$queryRaw<Array<{ timestamp: string; consumptionKwh: number; peakKw: number }>>(Prisma.sql`
+      SELECT to_char(${bucket}, ${format}) AS "timestamp",
+        COALESCE(SUM("consumptionKwh"), 0)::float8 AS "consumptionKwh",
+        COALESCE(MAX(COALESCE("powerKw", ("consumptionKwh" * 60.0) / NULLIF("intervalMinutes", 0))), 0)::float8 AS "peakKw"
+      FROM "EnergyReading" WHERE ${Prisma.join(readingFilters, ' AND ')}
+      GROUP BY ${bucket} ORDER BY ${bucket} ASC
+    `);
+    const includeSolar = !dataSource || dataSource === 'all' || dataSource === 'SYNTHETIC_DEMO';
+    const solarFilters = [Prisma.sql`s."organizationId" = ${orgId}`];
+    if (buildingId) solarFilters.push(Prisma.sql`i."buildingId" = ${String(buildingId)}`);
+    const solarPromise = includeSolar ? prisma.$queryRaw<Array<{ timestamp: string; solarKwh: number }>>(Prisma.sql`
+      SELECT to_char(date_trunc(${unit}, s."timestamp" AT TIME ZONE ${timezone}), ${format}) AS "timestamp",
+        COALESCE(SUM(s."generationKwh"), 0)::float8 AS "solarKwh"
+      FROM "SolarReading" s JOIN "SolarInstallation" i ON i."id" = s."installationId"
+      WHERE ${Prisma.join(solarFilters, ' AND ')}
+      GROUP BY date_trunc(${unit}, s."timestamp" AT TIME ZONE ${timezone})
+      ORDER BY date_trunc(${unit}, s."timestamp" AT TIME ZONE ${timezone}) ASC
+    `) : Promise.resolve([] as Array<{ timestamp: string; solarKwh: number }>);
+    const [energy, solar] = await Promise.all([energyPromise, solarPromise]);
+    const grouped = new Map<string, { timestamp: string; consumptionKwh: number; peakKw: number; solarKwh: number }>();
+    for (const row of energy) grouped.set(row.timestamp, { timestamp: row.timestamp, consumptionKwh: Number(row.consumptionKwh), peakKw: Number(row.peakKw), solarKwh: 0 });
+    for (const row of solar) { const item = grouped.get(row.timestamp) || { timestamp: row.timestamp, consumptionKwh: 0, peakKw: 0, solarKwh: 0 }; item.solarKwh = Number(row.solarKwh); grouped.set(row.timestamp, item); }
+    const data = [...grouped.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp)).map(item => ({ timestamp: item.timestamp, consumptionKwh: Math.round(item.consumptionKwh), peakKw: Math.round(item.peakKw * 10) / 10, solarKwh: Math.round(item.solarKwh), gridKwh: Math.round(Math.max(0, item.consumptionKwh - item.solarKwh)) }));
+    res.locals.analyticsRows = data.length;
     return res.json({ trends: data });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -498,19 +627,21 @@ export const getBuildingComparison = async (req: Request, res: Response) => {
   try {
     const orgId = req.user?.organizationId!;
     const dataSource = req.query.dataSource ? String(req.query.dataSource) : undefined;
-    const buildings = await prisma.building.findMany({
-      where: { organizationId: orgId },
-      include: {
-        energyReadings: {
-          where: dataSource && dataSource !== 'all' ? { dataSource } : undefined,
-          select: { consumptionKwh: true, powerKw: true },
-        },
-      },
-    });
-
+    const [buildings, aggregates] = await Promise.all([
+      prisma.building.findMany({ where: { organizationId: orgId }, select: { id: true, name: true, buildingType: true, totalArea: true } }),
+      prisma.$queryRaw<Array<{ buildingId: string; totalKwh: number; maxKw: number }>>(Prisma.sql`
+        SELECT "buildingId", COALESCE(SUM("consumptionKwh"), 0)::float8 AS "totalKwh",
+          COALESCE(MAX(COALESCE("powerKw", "consumptionKwh")), 0)::float8 AS "maxKw"
+        FROM "EnergyReading" WHERE "organizationId" = ${orgId}
+          ${dataSource && dataSource !== 'all' ? Prisma.sql`AND "dataSource" = ${dataSource}` : Prisma.empty}
+        GROUP BY "buildingId"
+      `),
+    ]);
+    const aggregateByBuilding = new Map(aggregates.map(row => [row.buildingId, row]));
     const comparison = buildings.map((b) => {
-      const totalKwh = b.energyReadings.reduce((sum, r) => sum + r.consumptionKwh, 0);
-      const maxKw = b.energyReadings.reduce((max, r) => Math.max(max, r.powerKw ?? r.consumptionKwh), 0);
+      const aggregate = aggregateByBuilding.get(b.id);
+      const totalKwh = Number(aggregate?.totalKwh || 0);
+      const maxKw = Number(aggregate?.maxKw || 0);
       return {
         buildingId: b.id,
         buildingName: b.name,
@@ -522,6 +653,7 @@ export const getBuildingComparison = async (req: Request, res: Response) => {
       };
     });
 
+    res.locals.analyticsRows = aggregates.length;
     return res.json({ comparison });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });

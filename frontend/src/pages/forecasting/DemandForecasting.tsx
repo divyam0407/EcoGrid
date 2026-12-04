@@ -37,6 +37,11 @@ export const DemandForecasting: React.FC = () => {
   const [monitoring, setMonitoring] = useState<any>(null);
   const [forecastHistory, setForecastHistory] = useState<any[]>([]);
   const [training, setTraining] = useState(false);
+  const [forecastMode, setForecastMode] = useState<'LIVE' | 'HISTORICAL_DEMO'>('LIVE');
+  const selectedMeter = meters.find(item => item.id === meterId);
+  const selectedModel = models.find(item => item.id === selectedModelId);
+  const latestValidTimestamp = selectedMeter?.latestValidTimestamp || null;
+  const latestAgeHours = latestValidTimestamp ? Math.max(0, (Date.now() - new Date(latestValidTimestamp).getTime()) / 3600000) : null;
   const chartData = [
     ...(forecastData?.history || []).map((point: any) => ({ ...point, observed_demand_kw: point.actual_kwh, predicted_demand_kw: null })),
     ...(forecastData?.forecasts || []).map((point: any) => ({ ...point, observed_demand_kw: null, series: 'Forecast' })),
@@ -102,9 +107,8 @@ export const DemandForecasting: React.FC = () => {
       const res = await api.post('/forecast/run', {
         meterId,
         modelId: selectedModelId,
-        horizonHours: horizon,
-        modelType,
-        dataSource,
+        horizonHours: forecastMode === 'HISTORICAL_DEMO' ? 24 : horizon,
+        mode: forecastMode,
       });
       setForecastData(res.data);
       const result = await api.get('/forecast/monitoring', { params: { meterId, modelId: selectedModelId } });
@@ -150,6 +154,7 @@ export const DemandForecasting: React.FC = () => {
           <select
             value={horizon}
             onChange={(e) => setHorizon(parseInt(e.target.value, 10))}
+            disabled={forecastMode === 'HISTORICAL_DEMO'}
             className="bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-emerald-500 font-semibold"
           >
             <option value={24}>Next 24 Hours</option>
@@ -167,12 +172,23 @@ export const DemandForecasting: React.FC = () => {
             className="flex items-center space-x-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>{loading ? 'Forecasting…' : 'Forecast'}</span>
+            <span>{loading ? 'Forecasting…' : forecastMode === 'HISTORICAL_DEMO' ? 'Run historical simulation' : 'Run live forecast'}</span>
           </button>
         </div>
       </div>
 
       {error && <div role="alert" className="rounded-lg border border-amber-700 bg-amber-950/40 p-3 text-xs text-amber-200">{error}</div>}
+
+      <section className="rounded-xl border border-slate-800 bg-slate-900 p-4">
+        <div className="grid gap-3 md:grid-cols-[minmax(220px,0.7fr)_1fr] md:items-center">
+          <label className="text-xs text-slate-300">Forecast mode<select value={forecastMode} onChange={event => { setForecastMode(event.target.value as 'LIVE' | 'HISTORICAL_DEMO'); setHorizon(24); setForecastData(null); setError(''); }} className="mt-1 block w-full rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"><option value="LIVE">Live operational forecast</option><option value="HISTORICAL_DEMO">Historical demo forecast</option></select></label>
+          <div className="text-xs text-slate-300"><b className="text-white">{forecastMode === 'LIVE' ? 'Live mode' : 'Historical simulation mode'}</b><p className="mt-1">{selectedMeter ? `${selectedMeter.building.name} · ${selectedMeter.meterName} · ${dataSource}` : 'Select a meter to see its forecast data.'}</p><p className="mt-1">Model: {selectedModel ? `v${selectedModel.version} · ${selectedModel.algorithm}${selectedModel.isActive ? ' · active' : ' · not active'}` : 'Select a registered model.'}</p><p className="mt-1">Latest valid observation: {latestValidTimestamp ? new Date(latestValidTimestamp).toISOString() : 'none'}{latestAgeHours != null ? ` · ${latestAgeHours.toFixed(1)} hours old` : ''}</p></div>
+        </div>
+        {forecastMode === 'LIVE' && latestAgeHours != null && latestAgeHours > 24 && <p className="mt-3 rounded border border-amber-800 bg-amber-950/30 p-2 text-xs text-amber-200">Live forecasting requires recent operational readings. This meter’s latest valid reading is older than 24 hours, so the existing freshness guard will block a current forecast. Choose Historical demo forecast to simulate from the last available observation.</p>}
+        {forecastMode === 'HISTORICAL_DEMO' && <p className="mt-3 text-xs text-slate-400">Generates 24 hourly predictions starting after the latest valid historical observation for this meter and source. This is a historical simulation, never today’s real-world demand. It uses no future energy, occupancy, weather or unsupported academic-calendar inputs.</p>}
+      </section>
+
+      {forecastData && <section className="rounded-xl border border-emerald-900 bg-emerald-950/20 p-4 text-xs text-emerald-100"><b>{forecastData.forecastMode === 'HISTORICAL_DEMO' ? 'Historical demo forecast generated' : 'Live forecast generated'}</b><div className="mt-2 grid gap-1 sm:grid-cols-2 lg:grid-cols-4"><span>Meter: {selectedMeter?.building.name} · {selectedMeter?.meterName}</span><span>Model: v{forecastData.model?.version} · {forecastData.model?.algorithm}</span><span>Anchor: {forecastData.historicalAnchorTimestamp ? new Date(forecastData.historicalAnchorTimestamp).toISOString() : latestValidTimestamp ? new Date(latestValidTimestamp).toISOString() : '—'}</span><span>Forecast start: {new Date(forecastData.forecastStart).toISOString()} · {forecastData.forecasts?.length || 0} hourly intervals</span></div>{forecastData.forecastMode === 'HISTORICAL_DEMO' && <p className="mt-2 text-amber-200">Historical simulation, not a current forecast. No future occupancy or weather was assumed; historical academic calendar/timetable coverage beyond the stored date range may be unavailable.</p>}{forecastData.missingFeatureLimitations?.map((limitation: string, index: number) => <p key={index} className="mt-1 text-slate-300">{limitation}</p>)}</section>}
 
       <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -293,9 +309,7 @@ export const DemandForecasting: React.FC = () => {
       <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl">
         <div className="flex items-center justify-between mb-4">
           <div>
-            <h3 className="text-sm font-bold text-white">
-              Historical readings and registered model forecast
-            </h3>
+            <h3 className="text-sm font-bold text-white">{forecastMode === 'HISTORICAL_DEMO' ? 'Historical readings and simulated demand' : 'Historical readings and registered model forecast'}</h3>
             <p className="text-[11px] text-slate-400">
               Forecast for the selected meter from {dataSource}; no occupancy or weather values are inferred.
             </p>

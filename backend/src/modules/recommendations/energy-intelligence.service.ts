@@ -36,15 +36,19 @@ function calendarMatches(reading: Reading, meter: any, events: any[]) {
   return events.some(e => (!e.buildingId || e.buildingId === reading.buildingId) && (!e.roomId || e.roomId === meter.roomId) && reading.timestamp >= e.startDatetime && reading.timestamp < e.endDatetime && ['HOLIDAY', 'VACATION'].includes(e.eventType));
 }
 function tariffRateAt(reading: Reading, tariffs: any[], timezone: string): Prisma.Decimal | null {
-  const tariff = tariffs.filter(t => reading.timestamp >= t.effectiveFrom && (!t.effectiveTo || reading.timestamp <= t.effectiveTo)).sort((a,b) => b.effectiveFrom.getTime() - a.effectiveFrom.getTime())[0];
+  const tariff = tariffs.filter(t => (!t.status || t.status === 'ACTIVE') && (t.energyUnit || 'KWH') === 'KWH' && t.effectiveFrom && t.pricePerKwh !== null && t.tariffType !== 'TIERED' && reading.timestamp >= t.effectiveFrom && (!t.effectiveTo || reading.timestamp <= t.effectiveTo)).sort((a,b) => b.effectiveFrom.getTime() - a.effectiveFrom.getTime())[0];
   if (!tariff) return null;
   if (!tariff.periods.length) return decimal(tariff.pricePerKwh);
+  if (tariff.periods.some((p: any) => p.season)) return null;
   const local = localParts(reading.timestamp, timezone);
-  const matching = tariff.periods.filter((p: any) => (p.dayType === 'ALL' || (p.dayType === 'WEEKEND' && local.weekend) || (p.dayType === 'WEEKDAY' && !local.weekend)) && timeWindow(p.startTime, p.endTime, local.time));
-  return matching.length === 1 ? decimal(matching[0].pricePerKwh) : null;
+  const weekday = ['MON','TUE','WED','THU','FRI','SAT','SUN'][local.day];
+  const matching = tariff.periods.filter((p: any) => (p.energyUnit || tariff.energyUnit || 'KWH') === 'KWH' && (!p.applicableDaysJson?.length || p.applicableDaysJson.includes(weekday)) && (!p.effectiveFrom || reading.timestamp >= p.effectiveFrom) && (!p.effectiveTo || reading.timestamp <= p.effectiveTo) && (p.dayType === 'ALL' || (p.dayType === 'WEEKEND' && local.weekend) || (p.dayType === 'WEEKDAY' && !local.weekend)) && timeWindow(p.startTime, p.endTime, local.time));
+  if (matching.length !== 1) return null;
+  const period = matching[0]; const rate = decimal(period.pricePerKwh);
+  return period.adjustmentType === 'PERCENTAGE' ? decimal(tariff.pricePerKwh).mul(decimal(1).add(rate.div(100))) : rate;
 }
 function tariffPeriodAt(reading: Reading, tariff: any, timezone: string): string | null {
-  if (reading.timestamp < tariff.effectiveFrom || (tariff.effectiveTo && reading.timestamp > tariff.effectiveTo)) return null;
+  if (!tariff.effectiveFrom || reading.timestamp < tariff.effectiveFrom || (tariff.effectiveTo && reading.timestamp > tariff.effectiveTo)) return null;
   if (!tariff.periods.length) return `${tariff.tariffName} (base rate)`;
   const local = localParts(reading.timestamp, timezone);
   const matches = tariff.periods.filter((p: any) => (p.dayType === 'ALL' || (p.dayType === 'WEEKEND' && local.weekend) || (p.dayType === 'WEEKDAY' && !local.weekend)) && timeWindow(p.startTime, p.endTime, local.time));
@@ -182,7 +186,7 @@ export async function generateRecommendations(organizationId: string, userId: st
     prisma.operationalSchedule.findMany({ where: { organizationId, status: 'ACTIVE' } }),
     prisma.academicCalendarEvent.findMany({ where: { organizationId, status: 'ACTIVE', startDatetime: { lt: now }, endDatetime: { gt: baselineStart } } }),
     prisma.occupancyRecord.findMany({ where: { organizationId, timestamp: { gte: baselineStart, lt: now } }, take: 50000 }),
-    prisma.electricityTariff.findMany({ where: { organizationId, effectiveFrom: { lt: now }, OR: [{ effectiveTo: null }, { effectiveTo: { gt: baselineStart } }] }, include: { periods: true }, orderBy: { effectiveFrom: 'desc' } }),
+    prisma.electricityTariff.findMany({ where: { organizationId, status: 'ACTIVE', effectiveFrom: { lt: now }, OR: [{ effectiveTo: null }, { effectiveTo: { gt: baselineStart } }] }, include: { periods: true }, orderBy: { effectiveFrom: 'desc' } }),
     prisma.anomaly.findMany({ where: { organizationId, status: { in: ['OPEN', 'INVESTIGATING'] }, detectedAt: { gte: analysisStart, lt: now } }, select: { id: true, meterId: true, anomalyType: true, severity: true, detectedAt: true } }),
   ]);
   if (readings.length >= 50000) throw new Error('Analysis window exceeded 50,000 readings; reduce the analysis window before refreshing recommendations.');
@@ -216,7 +220,7 @@ export async function generateRecommendations(organizationId: string, userId: st
     const dataSources = [...new Set(candidate.readings.map(r => r.dataSource))];
     const evidence = {
       sourceReadingIds: candidate.readings.map(r => r.id),
-      baselineComparisons: candidate.deltas.map(x => { const aligned = observedOccupancy(x.reading, meter, occupancyByReading); return { readingId: x.reading.id, timestamp: x.reading.timestamp.toISOString(), observedKwh: Number(x.reading.consumptionKwh), comparableBaselineMedianKwh: Number(x.baselineKwh), potentialDifferenceKwh: Number(x.savingKwh), comparisonCount: x.baselineCount, tariffPerKwh: x.rate?.toString() || null, occupancyCount: aligned?.occupancyCount ?? null, occupancyTimestamp: aligned?.occupancyTimestamp ?? null, occupancyAgeMs: aligned?.occupancyAgeMs ?? null, occupancyMatch: aligned?.occupancyMatch ?? 'UNMATCHED' }; }),
+      baselineComparisons: candidate.deltas.map(x => { const aligned = observedOccupancy(x.reading, meter, occupancyByReading); const people = aligned?.occupancyCount ?? null; return { readingId: x.reading.id, timestamp: x.reading.timestamp.toISOString(), observedKwh: Number(x.reading.consumptionKwh), comparableBaselineMedianKwh: Number(x.baselineKwh), potentialDifferenceKwh: Number(x.savingKwh), comparisonCount: x.baselineCount, tariffPerKwh: x.rate?.toString() || null, occupancyCount: people, occupancyTimestamp: aligned?.occupancyTimestamp ?? null, occupancyAgeMs: aligned?.occupancyAgeMs ?? null, occupancyMatch: aligned?.occupancyMatch ?? 'UNMATCHED', energyKwhPerObservedPerson: people && people > 0 ? Number(x.reading.consumptionKwh) / people : null, energyPerPersonStatus: people === 0 ? 'UNDEFINED_ZERO_OCCUPANCY' : people === null ? 'OCCUPANCY_UNAVAILABLE' : 'OBSERVED_METER_KWH_PER_BUILDING_OCCUPANT' }; }),
       occurrenceDays: [...candidate.days].sort(), occurrenceCount: candidate.readings.length, baselineSampleCount: candidate.baselineCount,
       dataSources, relevantAnomalyIds: anomalies.filter(a => a.meterId === meter.id && candidate.readings.some(r => Math.abs(a.detectedAt.getTime() - r.timestamp.getTime()) <= Math.max(1, r.intervalMinutes || 60) * 30000)).map(a => a.id),
       scoring: { weights: scoredWeights, score: scoring.score, components: { energyPercentile: scoring.energyRank, financialPercentile: scoring.costRank, evidenceQuality: scoring.evidenceScore, recurrence: scoring.recurrenceScore, operationalFeasibility: scoring.feasibilityScore } },

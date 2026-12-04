@@ -25,6 +25,7 @@ model Organization {
   energyReadings  EnergyReading[]
   schedules       OperationalSchedule[]
   calendarEvents  AcademicCalendarEvent[]
+  dailyCalendarRecords DailyAcademicCalendarRecord[]
   operationalInsights OperationalInsight[]
   tariffs         ElectricityTariff[]
   solar           SolarInstallation[]
@@ -41,6 +42,7 @@ model Organization {
   weatherObservations WeatherObservation[]
   benchmarkRuns   BenchmarkEvaluationRun[]
   forecastModels  ForecastModel[]
+  electricityBills ElectricityBillReconciliation[]
   invitations     OrganizationInvitation[]
   subscription    OrganizationSubscription?
   subscriptionEvents SubscriptionEvent[]
@@ -289,6 +291,28 @@ model AcademicCalendarEvent {
   @@unique([organizationId, recordKey])
 }
 
+model DailyAcademicCalendarRecord {
+  id             String   @id @default(uuid())
+  organizationId String
+  calendarDate   DateTime @db.Date
+  workingDay     Int
+  activityCode   String
+  sourceFilename String
+  sourceTimezone String   @default("Asia/Kolkata")
+  sourceRow      Int
+  importBatchId  String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  importBatch  DataImportBatch? @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, calendarDate])
+  @@index([organizationId, workingDay, calendarDate], map: "DailyCalendar_org_working_date_idx")
+  @@index([organizationId, activityCode, calendarDate], map: "DailyCalendar_org_activity_date_idx")
+  @@index([importBatchId])
+}
+
 model OperationalInsight {
   id                String   @id @default(uuid())
   organizationId    String
@@ -354,18 +378,45 @@ model ElectricityTariff {
   organizationId String
   tariffName     String
   tariffType     String    @default("TIME_OF_USE") // FLAT, TIME_OF_USE, TIERED, DEMAND_PEAK
-  pricePerKwh    Float
-  effectiveFrom  DateTime  @default(now())
+  pricePerKwh    Float?
+  effectiveFrom  DateTime? @default(now())
   effectiveTo    DateTime?
   allowGridExport Boolean   @default(false)
   exportPricePerKwh Decimal? @db.Decimal(12, 6)
   demandChargePerKw Decimal? @db.Decimal(12, 6)
+  demandChargeRate Decimal? @db.Decimal(12, 6)
   demandWindowMinutes Int    @default(60)
-  fixedCharge Decimal @default(0) @db.Decimal(12, 4)
+  fixedCharge Decimal? @default(0) @db.Decimal(12, 4)
   carbonEmissionKgPerKwh Decimal? @db.Decimal(12, 6)
+  providerName String?
+  consumerCategory String?
+  currency String?
+  billingCycle String?
+  timezone String?
+  electricityDutyPercent Decimal? @db.Decimal(8, 5)
+  fuelAdjustmentPerKwh Decimal? @db.Decimal(12, 6)
+  surchargePerKwh Decimal? @db.Decimal(12, 6)
+  sanctionedDemandKw Decimal? @db.Decimal(12, 4)
+  powerFactorThreshold Float?
+  powerFactorAdjustmentPerKwh Decimal? @db.Decimal(12, 6)
+  status String @default("ACTIVE")
+  energyUnit String @default("KWH")
+  slabCalculation String @default("PROGRESSIVE")
+  connectionScope String @default("DEFAULT")
+  demandChargeBasis String?
+  demandBillingFrequency String?
+  contractedDemandKw Decimal? @db.Decimal(12,4)
+  contractedDemandKva Decimal? @db.Decimal(12,4)
+  minimumBillingDemand Decimal? @db.Decimal(12,4)
+  minimumBillingDemandUnit String?
+  fixedChargeBasis String?
+  fixedBillingFrequency String?
 
   organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   periods      TariffPeriod[]
+  slabs        TariffSlab[]
+  components   TariffComponent[]
+  @@index([organizationId, providerName, consumerCategory, connectionScope, status, effectiveFrom, effectiveTo], map: "ElectricityTariff_org_scope_status_effective_idx")
 }
 
 model TariffPeriod {
@@ -376,8 +427,70 @@ model TariffPeriod {
   endTime     String // "06:00"
   pricePerKwh Float
   dayType     String @default("ALL") // WEEKDAY, WEEKEND, ALL
+  adjustmentType String @default("ABSOLUTE")
+  energyUnit String @default("KWH")
+  applicableDaysJson Json?
+  season String?
+  effectiveFrom DateTime?
+  effectiveTo DateTime?
 
   tariff ElectricityTariff @relation(fields: [tariffId], references: [id], onDelete: Cascade)
+}
+
+model TariffSlab {
+  id          String @id @default(uuid())
+  tariffId    String
+  lowerKwh    Float
+  upperKwh    Float?
+  pricePerKwh Float
+  energyUnit String @default("KWH")
+  billingCycle String?
+  progressive Boolean @default(true)
+  effectiveFrom DateTime?
+  effectiveTo DateTime?
+  tariff      ElectricityTariff @relation(fields: [tariffId], references: [id], onDelete: Cascade)
+
+  @@index([tariffId, lowerKwh])
+}
+
+model TariffComponent {
+  id String @id @default(uuid())
+  tariffId String
+  name String
+  calculationType String
+  calculationBasis String
+  rate Decimal @db.Decimal(14,6)
+  explicitBaseAmount Decimal? @db.Decimal(14,6)
+  energyUnit String?
+  billingFrequency String?
+  effectiveFrom DateTime?
+  effectiveTo DateTime?
+  mandatory Boolean @default(false)
+  classification String @default("SURCHARGE")
+  includeInEstimatedTotal Boolean @default(false)
+  sourceReference String?
+  notes String?
+  tariff ElectricityTariff @relation(fields: [tariffId], references: [id], onDelete: Cascade)
+  @@index([tariffId, effectiveFrom, effectiveTo])
+}
+
+model ElectricityBillReconciliation {
+  id String @id @default(uuid())
+  organizationId String
+  tariffId String?
+  billingPeriodStart DateTime
+  billingPeriodEnd DateTime
+  currency String
+  actualBillAmount Decimal @db.Decimal(14,2)
+  actualEnergy Decimal? @db.Decimal(14,4)
+  actualEnergyUnit String?
+  actualChargesJson Json?
+  sourceReference String?
+  notes String?
+  createdAt DateTime @default(now())
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  @@index([organizationId, billingPeriodStart, billingPeriodEnd])
+  @@index([organizationId, tariffId])
 }
 
 model SolarInstallation {
@@ -817,6 +930,7 @@ model DataImportBatch {
   rejectedRows     ImportRejectedRow[]
   schedules        OperationalSchedule[]
   calendarEvents   AcademicCalendarEvent[]
+  dailyCalendarRecords DailyAcademicCalendarRecord[]
   weatherObservations WeatherObservation[]
 
   @@unique([organizationId, requestFingerprint])

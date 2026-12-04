@@ -1,5 +1,13 @@
 import axios from 'axios';
 
+export function clearFormDataContentType<T extends { data?: unknown; headers?: any }>(config: T): T {
+  if (typeof FormData !== 'undefined' && config.data instanceof FormData && config.headers) {
+    if (typeof config.headers.delete === 'function') config.headers.delete('Content-Type');
+    else delete config.headers['Content-Type'];
+  }
+  return config;
+}
+
 const api = axios.create({
   baseURL: (import.meta as any).env?.VITE_API_URL || 'http://localhost:5001/api/v1',
   withCredentials: true,
@@ -11,6 +19,7 @@ const api = axios.create({
 let refreshRequest: Promise<string> | null = null;
 
 api.interceptors.request.use((config) => {
+  clearFormDataContentType(config);
   const token = localStorage.getItem('ecogrid_token');
   if (token && config.headers) {
     config.headers.Authorization = `Bearer ${token}`;

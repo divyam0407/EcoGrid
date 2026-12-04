@@ -5,7 +5,10 @@ import path from 'path';
 import csvParser from 'csv-parser';
 import { Readable } from 'stream';
 import { config, prisma } from '../../config';
-import { applyOperationalBuildingOverride, mapOperationalRows, OperationalFieldMapping, OperationalImportKind } from './operational-import-mapping';
+import { applyOperationalBuildingOverride, mapOperationalRows, OperationalFieldMapping, OperationalImportKind, parseDailyCalendarRow } from './operational-import-mapping';
+import { operationalImportTransactionFailure } from './operational-import-diagnostics';
+import { DailyCalendarPersistenceRow, toDailyCalendarCreateManyInput } from './daily-calendar-persistence';
+import type { Prisma } from '@prisma/client';
 
 const DAY_NAMES: Record<string, number> = { monday: 0, mon: 0, tuesday: 1, tue: 1, wednesday: 2, wed: 2, thursday: 3, thu: 3, friday: 4, fri: 4, saturday: 5, sat: 5, sunday: 6, sun: 6 };
 const csv = (value: unknown) => `"${String(value ?? '').replace(/"/g, '""')}"`;
@@ -50,6 +53,9 @@ function parseTimestamp(value: string, timezone: string): Date {
 
 const timeOk = (s: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(s);
 const json = (v: unknown) => JSON.stringify(v);
+export const dailyCalendarStorageError = (error: any) => error?.code === 'P2021'
+  ? 'Daily calendar storage is unavailable because its Prisma migration is not applied. Verify with the guarded demo:db status command; do not import until the migration status is reviewed.'
+  : 'Daily calendar storage could not be reached. Check the guarded demo database connection and retry.';
 
 export const getSchedules = async (req: Request, res: Response) => {
   try {
@@ -158,6 +164,13 @@ export const importOperationalCsv = async (req: Request, res: Response) => {
     }
   } catch (error: any) { return res.status(400).json({ error: error.message || 'CSV could not be parsed or its field mapping is invalid.' }); }
   if (!rows.length) return res.status(400).json({ error: 'CSV contains no data rows.' });
+  if (isCalendar && rows.some(row => ['date', 'activity', 'working_day'].every(field => row[field] !== undefined))) {
+    try {
+      await prisma.dailyAcademicCalendarRecord.findFirst({ where: { organizationId: orgId }, select: { id: true } });
+    } catch (error: any) {
+      return res.status(503).json({ error: dailyCalendarStorageError(error), migration: '20261202110000_calendar_tariff_intelligence' });
+    }
+  }
   const mappingKey = fieldMapping ? `:${JSON.stringify(Object.fromEntries(Object.entries(fieldMapping).sort(([a], [b]) => a.localeCompare(b))))}` : '';
   const fingerprint = crypto.createHash('sha256').update(`${dataSource}:${sha}${mappingKey}`).digest('hex');
   const existingBatch = await prisma.dataImportBatch.findUnique({ where: { organizationId_requestFingerprint: { organizationId: orgId, requestFingerprint: fingerprint } }, include: { files: true, rejectedRows: true } });
@@ -165,7 +178,7 @@ export const importOperationalCsv = async (req: Request, res: Response) => {
 
   const rejects: Array<{ rowNumber: number; rawTimestamp: string | null; rawValue: string | null; reason: string }> = [];
   const calendarSourceRows: Array<{ sourceRow: number; date: string; working_day: string; activity: string }> = [];
-  const accepted: any[] = []; const seen = new Set<string>(); const slots = new Map<string, Array<{ start: string; end: string }>>();
+  const accepted: any[] = []; const seen = new Set<string>(); const dailySeen = new Map<string, { workingDay: number; activityCode: string }>(); const slots = new Map<string, Array<{ start: string; end: string }>>();
   const buildings = await prisma.building.findMany({ where: { organizationId: orgId }, include: { rooms: true, departments: true } });
   const buildingById = new Map(buildings.map(b => [b.id, b]));
   const buildingOverride = fieldMapping?.building_id_override;
@@ -176,6 +189,20 @@ export const importOperationalCsv = async (req: Request, res: Response) => {
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]; const rowNo = i + 2;
     try {
+      const dailyBlend = isCalendar && ['date', 'activity', 'working_day'].every(field => r[field] !== undefined);
+      if (dailyBlend) {
+        const parsed = parseDailyCalendarRow(r);
+        calendarSourceRows.push({ sourceRow: rowNo, date: r.date, working_day: r.working_day, activity: r.activity });
+        const key = r.date; const prior = dailySeen.get(key);
+        if (prior) {
+          const exact = prior.workingDay === parsed.workingDay && prior.activityCode === parsed.activityCode;
+          rejects.push({ rowNumber: rowNo, rawTimestamp: r.date, rawValue: json(r), reason: exact ? 'Exact duplicate calendar date in this file; skipped.' : 'Conflicting calendar values for the same date in this file; review required.' });
+          continue;
+        }
+        dailySeen.set(key, { workingDay: parsed.workingDay, activityCode: parsed.activityCode });
+        accepted.push({ dailyCalendar: { ...parsed, sourceFilename: file.originalname, sourceTimezone: r.timezone || 'Asia/Kolkata', sourceRow: rowNo }, rawRow: r, key: `daily:${key}` });
+        continue;
+      }
       const timezone = r.timezone || 'UTC';
       if (!timezoneExists(timezone)) throw new Error(`Unknown IANA timezone: ${timezone}`);
       const names = buildingByName.get((r.building || '').toLowerCase()) || [];
@@ -225,7 +252,7 @@ export const importOperationalCsv = async (req: Request, res: Response) => {
         data = { organizationId: orgId, buildingId: building!.id, roomId: room!.id, departmentId: department?.id || null, activityName, activityType, dayOfWeek: day, startTime, endTime, startDatetime, endDatetime, expectedOccupancy: expected ?? 0, timezone, recurrenceRule, recurrenceEnd, sourceType: 'TIMETABLE_CSV', status: rowStatus, sourceRow: rowNo };
         key = [building.id, room!.id, day, startTime, endTime, activityName, recurrenceRule, startDatetime?.toISOString() || '', recurrenceEnd?.toISOString() || '', timezone].join('|');
       } else {
-        const dailyBlend = Boolean(r.date && r.activity !== undefined && r.working_day !== undefined);
+        const dailyBlend = false;
         const title = dailyBlend ? r.activity : r.title || '';
         const eventType = dailyBlend ? 'SPECIAL_EVENT' : (r.event_type || '').toUpperCase();
         if (!title || !['HOLIDAY','EXAMINATION','VACATION','SPECIAL_EVENT'].includes(eventType)) throw new Error('title and event_type (HOLIDAY, EXAMINATION, VACATION, SPECIAL_EVENT) are required.');
@@ -245,38 +272,68 @@ export const importOperationalCsv = async (req: Request, res: Response) => {
       seen.add(key); data.recordKey = crypto.createHash('sha256').update(key).digest('hex'); accepted.push({ data, key, rawRow: r });
     } catch (e: any) { rejects.push({ rowNumber: rowNo, rawTimestamp: r.start_datetime || r.start_time || null, rawValue: json(r), reason: e.message || 'Invalid row.' }); }
   }
-  const duplicateChecks = await Promise.all(accepted.map(async entry => isCalendar
+  const legacyDailyCalendar = new Map<string, { workingDay: number; activityCode: string }>();
+  if (isCalendar && accepted.some(entry => entry.dailyCalendar)) {
+    const priorBatches = await prisma.dataImportBatch.findMany({ where: { organizationId: orgId, dataSource: 'ACADEMIC_CALENDAR' }, select: { mappingJson: true } });
+    for (const batch of priorBatches) {
+      try {
+        const manifest = JSON.parse(batch.mappingJson || '{}');
+        for (const row of Array.isArray(manifest.calendarSourceRows) ? manifest.calendarSourceRows : []) {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(row.date)) legacyDailyCalendar.set(row.date, { workingDay: Number(row.working_day), activityCode: String(row.activity) });
+        }
+      } catch { /* An unreadable old manifest cannot be used to deduplicate safely. */ }
+    }
+  }
+  const duplicateChecks = await Promise.all(accepted.map(async entry => entry.dailyCalendar
+    ? (await prisma.dailyAcademicCalendarRecord.findFirst({ where: { organizationId: orgId, calendarDate: entry.dailyCalendar.calendarDate }, select: { workingDay: true, activityCode: true } })) || legacyDailyCalendar.get(entry.rawRow.date) || null
+    : isCalendar
     ? prisma.academicCalendarEvent.findFirst({ where: { organizationId: orgId, buildingId: entry.data.buildingId, roomId: entry.data.roomId, title: entry.data.title, eventType: entry.data.eventType, startDatetime: entry.data.startDatetime, endDatetime: entry.data.endDatetime, status: 'ACTIVE' }, select: { id: true } })
     : prisma.operationalSchedule.findFirst({ where: { organizationId: orgId, buildingId: entry.data.buildingId, roomId: entry.data.roomId, activityName: entry.data.activityName, status: 'ACTIVE', recurrenceRule: entry.data.recurrenceRule, recordKey: entry.data.recordKey }, select: { id: true } })));
   const valid = accepted.filter((_, i) => !duplicateChecks[i]);
-  accepted.forEach((_, i) => { if (duplicateChecks[i]) rejects.push({ rowNumber: accepted[i].data.sourceRow, rawTimestamp: accepted[i].rawRow.start_datetime || accepted[i].rawRow.start_time || null, rawValue: json(accepted[i].rawRow), reason: 'Duplicate of an existing active record.' }); });
+  accepted.forEach((entry, i) => {
+    const existing = duplicateChecks[i];
+    if (!existing) return;
+    const exact = entry.dailyCalendar && 'workingDay' in existing && existing.workingDay === entry.dailyCalendar.workingDay && existing.activityCode === entry.dailyCalendar.activityCode;
+    rejects.push({ rowNumber: entry.dailyCalendar?.sourceRow || entry.data.sourceRow, rawTimestamp: entry.dailyCalendar ? entry.rawRow.date : entry.rawRow.start_datetime || entry.rawRow.start_time || null, rawValue: json(entry.rawRow), reason: entry.dailyCalendar ? (exact ? 'Exact duplicate calendar date already imported; skipped.' : 'Conflicting calendar values already exist for this date; review required.') : 'Duplicate of an existing active record.' });
+  });
   const batchData: any = { organizationId: orgId, dataSource, datasetName: isCalendar ? 'Academic calendar' : 'Academic timetable', license: 'Organization supplied data', sourceUrl: null, originalFilename: file.originalname, fileSha256: sha, sourceTimezone: isCalendar ? 'Per-row IANA timezone; I-BLEND daily dates use Asia/Kolkata' : 'Per-row IANA timezone; defaults to UTC', rawUnit: 'Not applicable', preprocessingVer: 'a6.1', totalRowsProcessed: rows.length, validRecordsCount: valid.length, rejectedCount: rejects.length, status: rejects.length ? (valid.length ? 'COMPLETED_WITH_WARNINGS' : 'FAILED') : 'COMPLETED', progressPercent: 100, currentStage: 'Completed', completedAt: new Date(), requestFingerprint: fingerprint, mappingJson: json({ kind: dataSource, timezoneDefault: isCalendar ? 'Asia/Kolkata' : 'UTC', calendarSourceRows, ...(fieldMapping ? { fieldMapping } : {}) }), errorLogJson: rejects.length ? json(rejects.map(x => ({ rowNumber: x.rowNumber, reason: x.reason }))) : null, files: { create: { fieldName: 'file', originalFilename: file.originalname, sha256: sha, sizeBytes: file.size, mediaType: file.mimetype || 'text/csv', storagePath: `sha256:${sha}` } } };
   const sourceDirectory = path.resolve(config.importStorageDir, 'operational', orgId);
   const sourcePath = path.join(sourceDirectory, `${sha}.csv`);
   let sourceCreated = false;
+  let transactionStage = 'prepare source provenance file';
   try {
     await fs.mkdir(sourceDirectory, { recursive: true });
     try { await fs.writeFile(sourcePath, file.buffer, { flag: 'wx', mode: 0o600 }); sourceCreated = true; }
     catch (error: any) { if (error.code !== 'EEXIST') throw error; }
     batchData.files.create.storagePath = sourcePath;
+    transactionStage = 'create import batch and file manifest';
     const batch = await prisma.$transaction(async tx => {
       const created = await tx.dataImportBatch.create({ data: batchData });
       if (valid.length) {
-        if (isCalendar) await tx.academicCalendarEvent.createMany({ data: valid.map(x => ({ ...x.data, importBatchId: created.id })), skipDuplicates: true });
-        else await tx.operationalSchedule.createMany({ data: valid.map(x => ({ ...x.data, importBatchId: created.id })), skipDuplicates: true });
+        const daily: Prisma.DailyAcademicCalendarRecordCreateManyInput[] = valid
+          .filter((entry): entry is { dailyCalendar: DailyCalendarPersistenceRow } & typeof entry => Boolean(entry.dailyCalendar))
+          .map(entry => toDailyCalendarCreateManyInput(entry.dailyCalendar, orgId, created.id));
+        const operational = valid.filter(x => !x.dailyCalendar);
+        if (daily.length) { transactionStage = 'persist date-only daily calendar records'; await tx.dailyAcademicCalendarRecord.createMany({ data: daily, skipDuplicates: true }); }
+        if (operational.length && isCalendar) { transactionStage = 'persist individual calendar events'; await tx.academicCalendarEvent.createMany({ data: operational.map(x => ({ ...x.data, importBatchId: created.id })), skipDuplicates: true }); }
+        if (operational.length && !isCalendar) { transactionStage = 'persist operational timetable records'; await tx.operationalSchedule.createMany({ data: operational.map(x => ({ ...x.data, importBatchId: created.id })), skipDuplicates: true }); }
       }
-      if (rejects.length) await tx.importRejectedRow.createMany({ data: rejects.map(x => ({ batchId: created.id, fileField: 'file', rowNumber: x.rowNumber, rawTimestamp: x.rawTimestamp, rawValue: x.rawValue, reason: x.reason })) });
+      if (rejects.length) { transactionStage = 'persist rejected-row details'; await tx.importRejectedRow.createMany({ data: rejects.map(x => ({ batchId: created.id, fileField: 'file', rowNumber: x.rowNumber, rawTimestamp: x.rawTimestamp, rawValue: x.rawValue, reason: x.reason })) }); }
+      transactionStage = 'write import audit log';
       await tx.auditLog.create({ data: { organizationId: orgId, userId: req.user!.id, action: 'IMPORT', entityType: dataSource, entityId: created.id } });
       return created;
     });
-    res.status(201).json({ batch, importedCount: valid.length, rejectedCount: rejects.length, duplicate: false });
+    res.status(201).json({ batch, importedCount: valid.length, rejectedCount: rejects.length, skippedDuplicateCount: rejects.filter(row => /Exact duplicate/.test(row.reason)).length, conflictingDateCount: rejects.filter(row => /Conflicting calendar values/.test(row.reason)).length, duplicate: false });
   } catch (e: any) {
     if (sourceCreated) await fs.unlink(sourcePath).catch(() => undefined);
     if (e.code === 'P2002') {
       const batch = await prisma.dataImportBatch.findUnique({ where: { organizationId_requestFingerprint: { organizationId: orgId, requestFingerprint: fingerprint } } });
       if (batch) return res.json({ batch, duplicate: true });
     }
-    res.status(400).json({ error: 'Import failed transactionally; no schedule or calendar rows were committed.' });
+    const requestId = req.requestId || 'unavailable';
+    const failure = operationalImportTransactionFailure(e, transactionStage, requestId);
+    process.stderr.write(`${JSON.stringify({ level: 'error', event: 'operational_import_transaction_failed', requestId, category: dataSource, stage: transactionStage, ...failure.diagnostic })}\n`);
+    res.status(failure.status).json({ error: failure.publicMessage, requestId, category: dataSource, stage: transactionStage, ...(failure.diagnostic.code ? { code: failure.diagnostic.code } : {}) });
   }
 };
 
@@ -302,20 +359,30 @@ export const getOperationalAnalysis = async (req: Request, res: Response) => {
     if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from >= to || to.getTime() - from.getTime() > 93 * 86400000) return res.status(400).json({ error: 'Provide a valid date range of up to 93 days.' });
     const buildingId = req.query.buildingId ? String(req.query.buildingId) : undefined;
     if (buildingId && !await prisma.building.findFirst({ where: { id: buildingId, organizationId }, select: { id: true } })) return res.status(404).json({ error: 'Building not found.' });
-    const [readings, schedules, calendar, occupancy, org] = await Promise.all([
+    const [readings, schedules, calendar, occupancy, org, dailyCalendar] = await Promise.all([
       prisma.energyReading.findMany({ where: { organizationId, timestamp: { gte: from, lt: to }, qualityStatus: { in: ['VALIDATED','MEASURED','CALCULATED_INTERVAL'] }, ...(buildingId ? { buildingId } : {}), ...(req.query.dataSource ? { dataSource: String(req.query.dataSource) } : {}) }, include: { building: { select: { id: true, name: true, organizationId: true } }, meter: { select: { organizationId: true, buildingId: true, roomId: true, room: { select: { id: true, organizationId: true, roomNumber: true, expectedOperatingHours: true, departmentId: true } } } } }, orderBy: { timestamp: 'asc' }, take: 50000 }),
       prisma.operationalSchedule.findMany({ where: { organizationId, status: 'ACTIVE', buildingId: buildingId || undefined } }),
       prisma.academicCalendarEvent.findMany({ where: { organizationId, status: 'ACTIVE', startDatetime: { lt: to }, endDatetime: { gt: from }, buildingId: buildingId || undefined } }),
       prisma.occupancyRecord.findMany({ where: { organizationId, timestamp: { gte: from, lt: to }, ...(buildingId ? { buildingId } : {}) }, orderBy: { timestamp: 'asc' }, take: 50000 }),
       prisma.organization.findUnique({ where: { id: organizationId }, select: { timezone: true } }),
+      prisma.dailyAcademicCalendarRecord.findMany({ where: { organizationId, calendarDate: { gte: new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate() - 1)), lte: new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate() + 1)) } }, orderBy: { calendarDate: 'asc' } }),
     ]);
     const readingLimitReached = readings.length === 50000; const occupancyLimitReached = occupancy.length === 50000;
     const groups = new Map<string, any>(); let scheduledKwh = 0; let unscheduledKwh = 0; let holidayKwh = 0; let roomScoped = 0; let observedOcc = 0; let estimatedOcc = 0;
     let inconsistentReadings = 0;
+    const calendarDateFormatters = new Map<string, Intl.DateTimeFormat>();
+    const localCalendarDate = (date: Date, timezone: string) => {
+      let formatter = calendarDateFormatters.get(timezone);
+      if (!formatter) { formatter = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }); calendarDateFormatters.set(timezone, formatter); }
+      const parts = Object.fromEntries(formatter.formatToParts(date).map(p => [p.type, p.value]));
+      return `${parts.year}-${parts.month}-${parts.day}`;
+    };
+    const dailyCalendarByLocalDate = new Map(dailyCalendar.map(record => [`${record.sourceTimezone || 'Asia/Kolkata'}|${record.calendarDate.toISOString().slice(0, 10)}`, record]));
+    const calendarTimezones = [...new Set(dailyCalendar.map(record => record.sourceTimezone || 'Asia/Kolkata'))];
     for (const r of readings) {
       if (r.meter.organizationId !== organizationId || r.building.organizationId !== organizationId || r.meter.buildingId !== r.buildingId || (r.meter.roomId && r.meter.room?.organizationId !== organizationId)) { inconsistentReadings++; continue; }
       const roomId = r.meter.roomId || null; const roomData = roomId ? r.meter.room : null; const scope = roomId ? `room:${roomId}` : `building:${r.buildingId}`;
-      const key = `${r.buildingId}|${scope}`; const group = groups.get(key) || { buildingId: r.buildingId, building: r.building.name, roomId, room: roomId ? roomData?.roomNumber || null : null, granularity: roomId ? 'ROOM_LEVEL' : 'BUILDING_LEVEL', readingCount: 0, observedEnergyKwh: 0, scheduledKwh: 0, outsideScheduledKwh: 0, holidayKwh: 0, afterHoursKwh: 0, operatingHours: roomId ? roomData?.expectedOperatingHours || null : null, sources: new Set<string>(), limitations: new Set<string>() };
+      const key = `${r.buildingId}|${scope}`; const group = groups.get(key) || { buildingId: r.buildingId, building: r.building.name, roomId, room: roomId ? roomData?.roomNumber || null : null, granularity: roomId ? 'ROOM_LEVEL' : 'BUILDING_LEVEL', readingCount: 0, observedEnergyKwh: 0, scheduledKwh: 0, outsideScheduledKwh: 0, holidayKwh: 0, afterHoursKwh: 0, calendarEnergyKwh: { workingDay: 0, nonWorkingDay: 0, activityH: 0, activityL: 0 }, calendarMatchedReadings: 0, operatingHours: roomId ? roomData?.expectedOperatingHours || null : null, sources: new Set<string>(), limitations: new Set<string>() };
       const kw = Number(r.consumptionKwh); const d = r.timestamp;
       const matchingSchedule = schedules.find(s => {
         if (s.buildingId !== r.buildingId || (roomId && s.roomId && s.roomId !== roomId)) return false;
@@ -339,6 +406,8 @@ export const getOperationalAnalysis = async (req: Request, res: Response) => {
       const orgLocalTime = `${orgParts.find(x => x.type === 'hour')?.value}:${orgParts.find(x => x.type === 'minute')?.value}`;
       const onHoliday = calendar.some(e => (!e.buildingId || e.buildingId === r.buildingId) && (!e.roomId || e.roomId === roomId) && (!e.departmentId || e.departmentId === roomData?.departmentId) && d >= e.startDatetime && d < e.endDatetime && ['HOLIDAY','VACATION'].includes(e.eventType));
       group.readingCount++; group.observedEnergyKwh += kw; group.sources.add(r.dataSource);
+      const daily = calendarTimezones.map(tz => dailyCalendarByLocalDate.get(`${tz}|${localCalendarDate(d, tz)}`)).find(Boolean);
+      if (daily) { group.calendarMatchedReadings++; if (daily.workingDay === 1) group.calendarEnergyKwh.workingDay += kw; else group.calendarEnergyKwh.nonWorkingDay += kw; if (daily.activityCode === 'H') group.calendarEnergyKwh.activityH += kw; if (daily.activityCode === 'L') group.calendarEnergyKwh.activityL += kw; }
       if (roomId) roomScoped++;
       if (matching) { scheduledKwh += kw; group.scheduledKwh += kw; } else { unscheduledKwh += kw; group.outsideScheduledKwh += kw; }
       if (onHoliday) { holidayKwh += kw; group.holidayKwh += kw; }
@@ -362,6 +431,18 @@ export const getOperationalAnalysis = async (req: Request, res: Response) => {
       const actual = occ.filter(o => !['ESTIMATED','SCHEDULED'].includes(o.sourceType)); const estimated = occ.filter(o => o.sourceType === 'ESTIMATED');
       observedOcc += actual.length; estimatedOcc += estimated.length;
       g.occupancy = actual.length ? { classification: 'OBSERVED', count: actual.length, sourceTypes: [...new Set(actual.map(o => o.sourceType))], scope: g.roomId ? 'ROOM_LEVEL' : 'BUILDING_LEVEL' } : estimated.length ? { classification: 'ESTIMATED', count: estimated.length, sourceTypes: [...new Set(estimated.map(o => o.sourceType))], scope: g.roomId ? 'ROOM_LEVEL' : 'BUILDING_LEVEL' } : { classification: 'UNKNOWN', count: 0, note: 'No reliable occupancy observation is available for this scope.' };
+      const occupancyClass = { workingDay: { sum: 0, count: 0 }, nonWorkingDay: { sum: 0, count: 0 }, activityH: { sum: 0, count: 0 }, activityL: { sum: 0, count: 0 } };
+      for (const observation of actual) {
+        if (g.roomId || observation.roomId) continue;
+        const daily = calendarTimezones.map(tz => dailyCalendarByLocalDate.get(`${tz}|${localCalendarDate(observation.timestamp, tz)}`)).find(Boolean);
+        if (!daily) continue;
+        const value = Number(observation.occupancyCount);
+        const working = daily.workingDay === 1 ? occupancyClass.workingDay : occupancyClass.nonWorkingDay;
+        working.sum += value; working.count++;
+        const activity = daily.activityCode === 'H' ? occupancyClass.activityH : occupancyClass.activityL;
+        activity.sum += value; activity.count++;
+      }
+      g.calendar.occupancy = { buildingLevelOnly: !g.roomId, matchedObservations: occupancyClass.workingDay.count + occupancyClass.nonWorkingDay.count, averageByWorkingDay: occupancyClass.workingDay.count ? Number((occupancyClass.workingDay.sum / occupancyClass.workingDay.count).toFixed(1)) : null, averageByNonWorkingDay: occupancyClass.nonWorkingDay.count ? Number((occupancyClass.nonWorkingDay.sum / occupancyClass.nonWorkingDay.count).toFixed(1)) : null, averageActivityH: occupancyClass.activityH.count ? Number((occupancyClass.activityH.sum / occupancyClass.activityH.count).toFixed(1)) : null, averageActivityL: occupancyClass.activityL.count ? Number((occupancyClass.activityL.sum / occupancyClass.activityL.count).toFixed(1)) : null, note: 'Observed building-level occupancy averages are calculated only from matched source observations; they are not room occupancy and missing values are not interpolated.' };
       g.scheduledActivity = g.scheduledKwh > 0 ? 'SCHEDULED_ACTIVITY' : 'UNKNOWN';
       g.confidence = g.readingCount ? 'MEASURED_DATA' : 'NO_MEASUREMENTS';
       const pairs = [...(g.occupancyPairs?.values() || [])];
@@ -370,6 +451,7 @@ export const getOperationalAnalysis = async (req: Request, res: Response) => {
       g.insight = g.outsideScheduledKwh > 0 ? { category: 'ENERGY_OUTSIDE_SCHEDULE', title: 'Measured energy outside scheduled activity', reason: `${g.outsideScheduledKwh.toFixed(2)} kWh of measured energy occurred outside matching timetable windows. This does not establish that the space was vacant or that energy was wasted.`, recommendation: 'Review the readings, timetable coverage, equipment schedules, and occupancy evidence for this period.' } : null;
       g.afterHoursInsight = g.operatingHours && g.afterHoursKwh > 0 ? { category: 'ENERGY_OUTSIDE_STORED_HOURS', title: 'Measured energy outside stored room hours', reason: `${g.afterHoursKwh.toFixed(2)} kWh was measured outside this room's stored hours (${g.operatingHours}) in ${org?.timezone || 'UTC'}. The current room schema defaults to 08:00–18:00 unless changed.`, recommendation: 'Review room hours and equipment schedules; the reading alone does not prove avoidable use.' } : null;
       g.sources = [...g.sources]; g.limitations = [...g.limitations];
+      g.calendar = { energyKwh: Object.fromEntries(Object.entries(g.calendarEnergyKwh).map(([key, value]: [string, any]) => [key, Number(value.toFixed(3))])), matchedReadings: g.calendarMatchedReadings, coveragePercent: g.readingCount ? Number((100 * g.calendarMatchedReadings / g.readingCount).toFixed(1)) : 0, note: g.calendarMatchedReadings ? 'Activity H/L and working-day values are source classifications; non-working days are not automatically holidays.' : 'No daily calendar dates overlap this analysis window.' };
       const sourceClasses = [...new Set(g.sources.map((source: string) => /SYNTHETIC|DEMO/i.test(source) ? 'DEMO' : /BENCHMARK|BDG2|ASHRAE/i.test(source) ? 'BENCHMARK' : /REAL_WORLD|IBLEND/i.test(source) ? 'REAL_WORLD' : 'UNCLASSIFIED'))];
       g.dataClassification = sourceClasses.length === 1 ? sourceClasses[0] : 'MIXED';
       g.observedEnergyKwh = Number(g.observedEnergyKwh.toFixed(3)); g.scheduledKwh = Number(g.scheduledKwh.toFixed(3)); g.outsideScheduledKwh = Number(g.outsideScheduledKwh.toFixed(3)); g.holidayKwh = Number(g.holidayKwh.toFixed(3)); g.afterHoursKwh = Number(g.afterHoursKwh.toFixed(3));

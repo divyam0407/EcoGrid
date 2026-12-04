@@ -40,7 +40,7 @@ export const getOrganizationById = async (req: Request, res: Response) => {
           }
         },
         tariffs: {
-          include: { periods: true }
+          include: { periods: true, slabs: true, components: true }
         },
         members: {
           include: { user: { select: { id: true, name: true, email: true } } }

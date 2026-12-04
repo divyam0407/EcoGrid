@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import api from '../../services/api';
 import { formatMoney } from '../../utils/currency';
@@ -51,8 +51,12 @@ export const Dashboard: React.FC = () => {
   const [selectedSource, setSelectedSource] = useState('all');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState('');
+  const [billSaving, setBillSaving] = useState(false);
+  const [billMessage, setBillMessage] = useState('');
+  const [billForm, setBillForm] = useState({ billingPeriodStart: '', billingPeriodEnd: '', actualBillAmount: '', actualEnergy: '', actualEnergyUnit: 'KWH', currency: '', sourceReference: '', notes: '', actualChargesJson: '' });
   const [selectedBuilding, setSelectedBuilding] = useState<string>('all');
   const [timeRange, setTimeRange] = useState<string>('all');
+  const analyticsInFlight = useRef(false);
 
   useEffect(() => {
     fetchDashboardData();
@@ -61,6 +65,8 @@ export const Dashboard: React.FC = () => {
   useEffect(() => {
     if (selectedSource !== 'all' && selectedSource !== 'SYNTHETIC_DEMO') return;
     const refreshLiveSummary = async () => {
+      if (analyticsInFlight.current || document.visibilityState !== 'visible') return;
+      analyticsInFlight.current = true;
       const filters = new URLSearchParams({ days: timeRange, dataSource: selectedSource });
       if (selectedBuilding !== 'all') filters.set('buildingId', selectedBuilding);
       try {
@@ -71,12 +77,15 @@ export const Dashboard: React.FC = () => {
         setSummary(summaryResult.data);
         setTrends(trendResult.data.trends || []);
       } catch { /* Keep the last successfully loaded dashboard values during a brief poll failure. */ }
+      finally { analyticsInFlight.current = false; }
     };
-    const timer = window.setInterval(() => void refreshLiveSummary(), 15_000);
+    const timer = window.setInterval(() => void refreshLiveSummary(), 60_000);
     return () => window.clearInterval(timer);
   }, [selectedBuilding, selectedSource, timeRange]);
 
   const fetchDashboardData = async () => {
+    if (analyticsInFlight.current) return;
+    analyticsInFlight.current = true;
     setLoading(true);
     setError('');
     try {
@@ -99,8 +108,21 @@ export const Dashboard: React.FC = () => {
       console.error('Error fetching dashboard telemetry:', err);
       setError('Campus energy data could not be loaded. Check your connection and try again.');
     } finally {
+      analyticsInFlight.current = false;
       setLoading(false);
     }
+  };
+
+  const saveActualBill = async (event: React.FormEvent) => {
+    event.preventDefault(); setBillSaving(true); setBillMessage('');
+    try {
+      const actualCharges = billForm.actualChargesJson.trim() ? JSON.parse(billForm.actualChargesJson) : undefined;
+      await api.post('/energy/billing-reconciliations', { ...billForm, currency: billForm.currency || summary?.currency, actualCharges, actualBillAmount: Number(billForm.actualBillAmount), actualEnergy: billForm.actualEnergy === '' ? null : Number(billForm.actualEnergy), actualEnergyUnit: billForm.actualEnergy === '' ? null : billForm.actualEnergyUnit });
+      setBillMessage('Actual bill saved. It will be compared only with a full estimate for the same period and currency.');
+      setBillForm({ ...billForm, actualBillAmount: '', actualEnergy: '', sourceReference: '', notes: '', actualChargesJson: '' });
+      await fetchDashboardData();
+    } catch (err: any) { setBillMessage(err.response?.data?.error || 'Actual bill could not be saved.'); }
+    finally { setBillSaving(false); }
   };
 
   const COLORS = ['#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6'];
@@ -192,9 +214,9 @@ export const Dashboard: React.FC = () => {
             <DollarSign className="w-4 h-4 text-blue-400" />
           </div>
           <div className="text-xl font-bold text-white">
-            {summary?.totalExpenditure != null ? formatMoney(summary.totalExpenditure, summary.currency) : 'Unavailable'}
+            {summary?.totalExpenditure != null ? formatMoney(summary.totalExpenditure, summary.costCurrency || summary.currency) : 'Unavailable'}
           </div>
-          <div className="text-[10px] text-slate-400 mt-1">Based on configured tariff</div>
+          <div className="text-[10px] text-slate-400 mt-1">{summary?.costCalculation?.status === 'TARIFF_NOT_CONFIGURED' ? 'Tariff not configured' : summary?.costCalculation?.billEstimateComplete ? 'Estimated bill calculation; not an actual bill' : summary?.costCalculation?.estimatedEnergyCharges != null ? 'Partial estimated bill; review coverage and excluded charges' : 'Unavailable for incomplete or ambiguous tariff coverage'}</div>
         </div>
 
         {/* Card 4: Solar Generation */}
@@ -221,6 +243,16 @@ export const Dashboard: React.FC = () => {
           <div className="text-[10px] text-emerald-300/80 mt-1">Priced A7 potential for its observed evidence window; not monthly</div>
         </div>
       </div>
+
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4 sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="text-sm font-semibold text-white">Tariff and electricity cost</h2><p className="mt-1 text-[10px] text-slate-400">{summary?.costCalculation?.allocation || 'Loading cost coverage…'}</p></div><Link to="/settings" className="text-xs text-emerald-300 underline">Configure tariff</Link></div>
+        <p className="mt-2 text-xs text-slate-300">{summary?.costCalculation?.status === 'TARIFF_NOT_CONFIGURED' ? 'No active tariff is configured for this organization.' : summary?.costCalculation?.status === 'FEEDER_TOPOLOGY_UNVERIFIED' ? 'Meter estimates are listed separately; combined expenditure is withheld because main and UPS overlap is unverified.' : summary?.costCalculation?.status === 'MIXED_CURRENCY' ? 'Meter estimates use different tariff currencies; combined expenditure is withheld.' : `${summary?.costCalculation?.coveredReadings || 0} readings priced · ${summary?.costCalculation?.unavailableReadings || 0} readings unavailable.`}</p>
+        {summary?.averageCostPerKwh != null && <p className="mt-1 text-xs text-slate-300">Average energy charge: {formatMoney(summary.averageCostPerKwh, summary.costCurrency || summary.currency)} / kWh {summary?.costAnalysis?.peakHourExpenditure?.[0] && <span className="text-slate-400">· Highest hourly expenditure at hour {String(summary.costAnalysis.peakHourExpenditure[0].hour).padStart(2, '0')}:00: {formatMoney(summary.costAnalysis.peakHourExpenditure[0].cost, summary.costCurrency || summary.currency)}</span>}</p>}
+        {!!summary?.costAnalysis?.byMeter?.length && <div className="mt-3 grid gap-4 lg:grid-cols-2"><div><h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Per-meter estimate</h3><div className="mt-2 space-y-1">{summary.costAnalysis.byMeter.slice(0, 8).map((meter: any) => <div key={meter.meterId} className="flex justify-between gap-3 text-xs"><span className="truncate text-slate-300">{meter.buildingName} · {meter.meterName} <span className="text-slate-500">({meter.meterType})</span></span><span className="shrink-0 text-white">{meter.cost != null ? formatMoney(meter.cost, meter.currency || summary.currency) : 'Unavailable'}</span></div>)}</div></div><div><h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Recent monthly estimates by meter</h3><div className="mt-2 space-y-1">{summary.costAnalysis.monthly.slice(-6).map((month: any) => <div key={`${month.meterId}:${month.month}`} className="flex justify-between gap-3 text-xs"><span className="text-slate-300">{month.month} · {month.buildingName} / {month.meterName}</span><span className="shrink-0 text-white">{month.cost != null ? formatMoney(month.cost, month.currency || summary.currency) : 'Unavailable'}</span></div>)}</div></div></div>}
+        {summary?.costCalculation?.excludedComponents?.length > 0 && <p className="mt-3 text-[10px] text-slate-500">Excluded: {summary.costCalculation.excludedComponents.join(', ')}.</p>}
+        {!!summary?.costCalculation?.cycleBreakdown?.length && <div className="mt-4 overflow-x-auto"><h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Billing-cycle calculation breakdown</h3><table className="mt-2 w-full min-w-[680px] text-left text-xs"><thead className="text-slate-500"><tr><th className="py-1">Meter / month</th><th>Energy / slab</th><th>Fixed</th><th>Demand</th><th>Other included</th><th>Estimated total</th><th>Status</th></tr></thead><tbody>{summary.costCalculation.cycleBreakdown.slice(-12).map((cycle: any) => <tr key={`${cycle.meterId}:${cycle.month}`} className="border-t border-slate-800"><td className="py-2 text-slate-300">{cycle.meterName} · {cycle.month}</td><td>{cycle.energyCharge != null ? formatMoney(cycle.energyCharge, cycle.currency) : cycle.slabCharge != null ? formatMoney(cycle.slabCharge, cycle.currency) : 'Unpriced'}</td><td>{cycle.fixedCharge != null ? formatMoney(cycle.fixedCharge, cycle.currency) : '—'}</td><td>{cycle.demandCharge != null ? formatMoney(cycle.demandCharge, cycle.currency) : '—'}</td><td>{cycle.additionalComponents?.map((c: any) => `${c.name}: ${c.amount != null ? formatMoney(c.amount, cycle.currency) : 'Unpriced'} (${c.included ? 'included' : c.status === 'EXCLUDED' ? 'excluded' : c.status.toLowerCase()})`).join(', ') || '—'}</td><td>{cycle.status === 'UNPRICED' || cycle.status === 'UNSUPPORTED' ? 'Unavailable' : formatMoney(cycle.estimatedTotal, cycle.currency)}</td><td className={cycle.partialPeriod || cycle.warnings?.length ? 'text-amber-300' : 'text-emerald-300'}>{cycle.partialPeriod ? 'Partial period' : cycle.status}</td></tr>)}</tbody></table>{(summary.costCalculation.unpricedComponents?.length > 0 || summary.costCalculation.excludedComponents?.length > 0) && <ul className="mt-2 space-y-1 text-[10px] text-amber-300">{[...summary.costCalculation.unpricedComponents, ...(summary.costCalculation.excludedComponents || [])].slice(0, 8).map((item: any, i: number) => <li key={`${item.componentId || item.name}:${i}`}>{item.name}: {item.reason}</li>)}</ul>}</div>}
+        <div className="mt-4 grid gap-4 border-t border-slate-800 pt-4 lg:grid-cols-2"><div><h3 className="text-xs font-semibold text-white">Actual bill comparison</h3>{summary?.costCalculation?.actualBillComparisons?.length ? <div className="mt-2 space-y-2">{summary.costCalculation.actualBillComparisons.slice(0, 4).map((bill: any) => <div key={bill.id} className="rounded-lg bg-slate-950 p-3 text-xs"><div className="flex justify-between gap-3"><span className="text-slate-300">{new Date(bill.billingPeriodStart).toLocaleDateString()}–{new Date(bill.billingPeriodEnd).toLocaleDateString()}</span><span className="text-white">Actual {formatMoney(bill.actualBillAmount, bill.currency)}</span></div><div className="mt-1 text-slate-400">{bill.status === 'COMPARED' ? `Estimate ${formatMoney(bill.estimatedAmount, bill.currency)} · variance ${formatMoney(bill.variance, bill.currency)} (${bill.variancePercent ?? '—'}%)` : bill.reason}</div>{bill.sourceReference && <div className="mt-1 text-slate-500">Source: {bill.sourceReference}</div>}{bill.actualCharges && <pre className="mt-1 whitespace-pre-wrap text-[10px] text-slate-500">Actual charge breakdown: {JSON.stringify(bill.actualCharges)}</pre>}</div>)}</div> : <p className="mt-2 text-[11px] text-slate-500">No actual bill has been recorded for the selected range.</p>}</div><form onSubmit={saveActualBill} className="space-y-2"><h3 className="text-xs font-semibold text-white">Record an actual bill</h3><p className="text-[10px] text-slate-500">Manual comparison record only. It does not change tariff settings or meter readings.</p><div className="grid gap-2 sm:grid-cols-2"><input required aria-label="Bill period start" type="date" value={billForm.billingPeriodStart} onChange={e => setBillForm({ ...billForm, billingPeriodStart: e.target.value })} className="rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"/><input required aria-label="Bill period end" type="date" value={billForm.billingPeriodEnd} onChange={e => setBillForm({ ...billForm, billingPeriodEnd: e.target.value })} className="rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"/><input required aria-label="Actual bill amount" type="number" min="0" step="0.01" value={billForm.actualBillAmount} onChange={e => setBillForm({ ...billForm, actualBillAmount: e.target.value })} placeholder="Actual bill amount" className="rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"/><input required maxLength={3} aria-label="Bill currency" value={billForm.currency || summary?.currency || ''} onChange={e => setBillForm({ ...billForm, currency: e.target.value.toUpperCase() })} placeholder="Currency code" className="rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"/><input aria-label="Actual billed energy" type="number" min="0" step="any" value={billForm.actualEnergy} onChange={e => setBillForm({ ...billForm, actualEnergy: e.target.value })} placeholder="Actual energy (optional)" className="rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"/><select aria-label="Actual energy unit" value={billForm.actualEnergyUnit} onChange={e => setBillForm({ ...billForm, actualEnergyUnit: e.target.value })} className="rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"><option>KWH</option><option>KVAH</option><option>MWH</option></select><input aria-label="Bill source reference" value={billForm.sourceReference} onChange={e => setBillForm({ ...billForm, sourceReference: e.target.value })} placeholder="Bill reference / source" className="rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"/><input aria-label="Bill notes" value={billForm.notes} onChange={e => setBillForm({ ...billForm, notes: e.target.value })} placeholder="Notes" className="rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"/></div><textarea aria-label="Actual charge breakdown JSON" value={billForm.actualChargesJson} onChange={e => setBillForm({ ...billForm, actualChargesJson: e.target.value })} placeholder="Optional JSON: energyCharges, billingDemandKw or billingDemandKva" className="min-h-16 w-full rounded border border-slate-700 bg-slate-950 p-2 text-xs text-white"/>{billMessage && <p className="text-[11px] text-amber-300">{billMessage}</p>}<button disabled={billSaving} className="rounded bg-emerald-700 px-3 py-2 text-xs text-white disabled:opacity-50">{billSaving ? 'Saving…' : 'Save actual bill'}</button></form></div>
+      </section>
 
       {/* Secondary Quick-Status Row */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">

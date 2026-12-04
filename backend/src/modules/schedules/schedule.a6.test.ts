@@ -180,7 +180,7 @@ test('independent multi-file occupancy import preserves building granularity, pr
 });
 
 test('I-BLEND daily calendar mapping preserves source metadata without creating timetable rows', async () => {
-  const text = 'Date,working_day,activity\n2016-05-01,0,Sunday\n2016-05-02,1,Teaching day';
+  const text = 'Date,working_day,activity\n2016-05-01,0,L\n2016-05-02,1,H';
   const form = csvFile(text, 'iblend-calendar-fixture.csv');
   form.set('fieldMapping', JSON.stringify({ date: 'Date', working_day: 'working_day', activity: 'activity' }));
   const response = await fetch(`${base}/schedules/calendar/import`, { method: 'POST', headers: auth(), body: form });
@@ -189,14 +189,17 @@ test('I-BLEND daily calendar mapping preserves source metadata without creating 
   assert.equal(imported.importedCount, 2);
   assert.equal(imported.rejectedCount, 0);
 
-  const events = await prisma.academicCalendarEvent.findMany({ where: { importBatchId: imported.batch.id }, orderBy: { startDatetime: 'asc' } });
-  assert.equal(events.length, 2);
-  assert.equal(events[0].title, 'Sunday');
-  assert.equal(events[0].eventType, 'SPECIAL_EVENT');
-  assert.equal(events[0].timezone, 'Asia/Kolkata');
-  assert.equal(events[0].startDatetime.toISOString(), '2016-04-30T18:30:00.000Z');
-  assert.equal(events[0].endDatetime.toISOString(), '2016-05-01T18:30:00.000Z');
-  assert.equal(events[1].eventType, 'SPECIAL_EVENT');
+  const events = await prisma.academicCalendarEvent.findMany({ where: { importBatchId: imported.batch.id } });
+  assert.equal(events.length, 0);
+  const daily = await prisma.dailyAcademicCalendarRecord.findMany({ where: { importBatchId: imported.batch.id }, orderBy: { calendarDate: 'asc' } });
+  assert.equal(daily.length, 2);
+  assert.equal(daily[0].calendarDate.toISOString().slice(0, 10), '2016-05-01');
+  assert.equal(daily[0].workingDay, 0);
+  assert.equal(daily[0].activityCode, 'L');
+  assert.equal(daily[0].sourceTimezone, 'Asia/Kolkata');
+  assert.equal(daily[0].sourceRow, 2);
+  assert.equal(daily[1].workingDay, 1);
+  assert.equal(daily[1].activityCode, 'H');
   assert.equal(await prisma.operationalSchedule.count({ where: { importBatchId: imported.batch.id } }), 0);
 
   const batch = await prisma.dataImportBatch.findUnique({ where: { id: imported.batch.id }, include: { files: true } });
@@ -205,8 +208,8 @@ test('I-BLEND daily calendar mapping preserves source metadata without creating 
   assert.equal(batch?.files[0].sha256, batch?.fileSha256);
   const mapping = JSON.parse(batch?.mappingJson || '{}');
   assert.deepEqual(mapping.calendarSourceRows, [
-    { sourceRow: 2, date: '2016-05-01', working_day: '0', activity: 'Sunday' },
-    { sourceRow: 3, date: '2016-05-02', working_day: '1', activity: 'Teaching day' },
+    { sourceRow: 2, date: '2016-05-01', working_day: '0', activity: 'L' },
+    { sourceRow: 3, date: '2016-05-02', working_day: '1', activity: 'H' },
   ]);
 
   const retryForm = csvFile(text, 'iblend-calendar-fixture.csv');
@@ -214,7 +217,57 @@ test('I-BLEND daily calendar mapping preserves source metadata without creating 
   const retry = await fetch(`${base}/schedules/calendar/import`, { method: 'POST', headers: auth(), body: retryForm });
   assert.equal(retry.status, 200);
   assert.equal(((await retry.json()) as any).duplicate, true);
-  assert.equal(await prisma.academicCalendarEvent.count({ where: { importBatchId: imported.batch.id } }), 2);
+  assert.equal(await prisma.dailyAcademicCalendarRecord.count({ where: { importBatchId: imported.batch.id } }), 2);
+
+  const duplicateText = 'Date,working_day,activity\n2016-05-01,0,L\n2016-05-02,0,L';
+  const duplicateForm = csvFile(duplicateText, 'iblend-calendar-duplicates.csv');
+  duplicateForm.set('fieldMapping', JSON.stringify({ date: 'Date', working_day: 'working_day', activity: 'activity' }));
+  const duplicateResponse = await fetch(`${base}/schedules/calendar/import`, { method: 'POST', headers: auth(), body: duplicateForm });
+  assert.equal(duplicateResponse.status, 201);
+  const duplicateBody: any = await duplicateResponse.json();
+  assert.equal(duplicateBody.importedCount, 0);
+  assert.equal(duplicateBody.rejectedCount, 2);
+  const duplicateBatch = await prisma.dataImportBatch.findUnique({ where: { id: duplicateBody.batch.id }, include: { rejectedRows: true } });
+  assert.equal(duplicateBatch?.rejectedRows.length, 2);
+  assert.match(duplicateBatch?.rejectedRows[0].reason || '', /Exact duplicate/);
+  assert.match(duplicateBatch?.rejectedRows[1].reason || '', /Conflicting calendar values/);
+  assert.equal(await prisma.dailyAcademicCalendarRecord.count({ where: { organizationId: orgA.id, calendarDate: { gte: new Date('2016-05-01T00:00:00.000Z'), lte: new Date('2016-05-02T00:00:00.000Z') } } }), 2);
+});
+
+test('daily calendar files use one multipart file each and a failed second upload retries independently', async () => {
+  const mapping = JSON.stringify({ date: 'Date', working_day: 'working_day', activity: 'activity' });
+  const firstText = 'Date,working_day,activity\n2016-06-01,1,L';
+  const firstForm = csvFile(firstText, 'iblend-first.csv');
+  firstForm.set('fieldMapping', mapping);
+  assert.equal(firstForm.getAll('file').length, 1);
+  const firstResponse = await fetch(`${base}/schedules/calendar/import`, { method: 'POST', headers: auth(), body: firstForm });
+  assert.equal(firstResponse.status, 201);
+  const first = await firstResponse.json() as any;
+  assert.equal(first.importedCount, 1);
+  const firstBatchCount = await prisma.dataImportBatch.count({ where: { organizationId: orgA.id, originalFilename: 'iblend-first.csv' } });
+  assert.equal(firstBatchCount, 1);
+
+  const failedForm = csvFile('Date,working_day,activity\n', 'iblend-second.csv');
+  failedForm.set('fieldMapping', mapping);
+  const failedResponse = await fetch(`${base}/schedules/calendar/import`, { method: 'POST', headers: auth(), body: failedForm });
+  assert.equal(failedResponse.status, 400);
+  assert.equal(await prisma.dailyAcademicCalendarRecord.count({ where: { importBatchId: first.batch.id } }), 1);
+
+  const retryForm = csvFile('Date,working_day,activity\n2016-06-02,0,H', 'iblend-second.csv');
+  retryForm.set('fieldMapping', mapping);
+  assert.equal(retryForm.getAll('file').length, 1);
+  const retryResponse = await fetch(`${base}/schedules/calendar/import`, { method: 'POST', headers: auth(), body: retryForm });
+  assert.equal(retryResponse.status, 201);
+  const retried = await retryResponse.json() as any;
+  assert.equal(retried.importedCount, 1);
+  assert.equal(await prisma.dailyAcademicCalendarRecord.count({ where: { importBatchId: first.batch.id } }), 1);
+  assert.equal(await prisma.dataImportBatch.count({ where: { organizationId: orgA.id, originalFilename: 'iblend-first.csv' } }), firstBatchCount);
+
+  const firstDuplicate = csvFile(firstText, 'iblend-first.csv');
+  firstDuplicate.set('fieldMapping', mapping);
+  const duplicateResponse = await fetch(`${base}/schedules/calendar/import`, { method: 'POST', headers: auth(), body: firstDuplicate });
+  assert.equal(duplicateResponse.status, 200);
+  assert.equal(((await duplicateResponse.json()) as any).duplicate, true);
 });
 
 test('calendar import, analysis scope, holiday energy, and observed occupancy are explicit', async () => {
